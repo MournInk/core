@@ -55,4 +55,4 @@ cargo run --locked --release -p mcl-bench --bin mcl-bench
 
 ## 许可
 
-MIT OR Apache-2.0。
+[MIT](LICENSE) OR [Apache-2.0](LICENSE-APACHE)。

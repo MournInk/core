@@ -30,3 +30,53 @@ jobs:
         env:
           MCL_BENCH_SAMPLES: "1"
         run: cargo run --locked -p mcl-bench --release --bin mcl-bench
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Verify the full locked workspace on Rust 1.85
+        run: cargo +1.85.0 test --locked --workspace --all-targets
+      - name: Verify the minimum core on Rust 1.85
+        run: cargo +1.85.0 test --locked -p mcl-core --no-default-features
+
+  features:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: core
+            combinations: minimal verify archive java launch
+          - group: transport
+            combinations: http download install java-runtime auth java,auth
+          - group: loaders
+            combinations: fabric quilt forge neoforge
+          - group: hosts
+            combinations: launcher install,launch launcher,fabric launcher,quilt,neoforge full
+    name: Features (${{ matrix.group }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check independent configurations
+        env:
+          COMBINATIONS: ${{ matrix.combinations }}
+        run: |
+          for combination in $COMBINATIONS; do
+            options=(--locked -p mcl-core --no-default-features)
+            if [[ "$combination" != minimal ]]; then
+              options+=(--features "$combination")
+            fi
+            cargo clippy "${options[@]}" --all-targets -- -D warnings
+            cargo test "${options[@]}" --lib
+          done
+      - name: Populate registry cache for the isolated host
+        if: matrix.group == 'hosts'
+        run: cargo fetch --locked
+      - name: Compile and run standalone consumers
+        if: matrix.group == 'hosts'
+        run: python3 ci/check-host.py
