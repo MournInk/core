@@ -16,7 +16,7 @@
 //! so a user can override `-Xmx` (later wins) but cannot accidentally drop the
 //! classpath.
 
-use crate::auth::GameSession;
+use crate::domain::GameSession;
 use crate::error::Result;
 use crate::paths::GamePaths;
 use crate::resolve::{

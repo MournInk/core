@@ -79,7 +79,7 @@ impl ResolvedVersion {
                         c.classifier = Some(native.classifier.clone());
                     }
                     let rel_path = art.path.clone().unwrap_or_else(|| c.path());
-                    crate::util::fs::validate_relative_path(&rel_path)?;
+                    crate::domain::validate_relative_path(&rel_path)?;
                     out.push(ResolvedLibrary {
                         coord: c,
                         rel_path,
@@ -98,7 +98,7 @@ impl ResolvedVersion {
                 .ok_or_else(|| Error::InvalidVersion(format!("bad library name '{}'", lib.name)))?;
             if let Some(art) = downloads.and_then(|d| d.artifact.as_ref()) {
                 let rel_path = art.path.clone().unwrap_or_else(|| coord.path());
-                crate::util::fs::validate_relative_path(&rel_path)?;
+                crate::domain::validate_relative_path(&rel_path)?;
                 out.push(ResolvedLibrary {
                     coord,
                     rel_path,
@@ -110,7 +110,7 @@ impl ResolvedVersion {
             } else if let Some(base) = lib.url.as_deref() {
                 // Fabric/Quilt style: `url` is a Maven base, no `downloads` object.
                 let rel_path = coord.path();
-                crate::util::fs::validate_relative_path(&rel_path)?;
+                crate::domain::validate_relative_path(&rel_path)?;
                 let url = join_maven_url(base, &rel_path);
                 out.push(ResolvedLibrary {
                     coord,
@@ -123,7 +123,7 @@ impl ResolvedVersion {
             } else {
                 // Coordinate-only library: point at the default Maven mirror.
                 let rel_path = coord.path();
-                crate::util::fs::validate_relative_path(&rel_path)?;
+                crate::domain::validate_relative_path(&rel_path)?;
                 let url = join_maven_url(DEFAULT_LIBRARY_BASE, &rel_path);
                 out.push(ResolvedLibrary {
                     coord,
@@ -146,7 +146,7 @@ impl ResolvedVersion {
         platform: &Platform,
         features: &Features,
     ) -> Result<Vec<PathBuf>> {
-        crate::util::fs::validate_path_component(self.jar_id(), "version jar id")?;
+        crate::domain::validate_path_component(self.jar_id(), "version jar id")?;
         let resolved = self.resolve_libraries(platform, features)?;
         // Deduplicate by `group:artifact[:classifier]`, keeping the LAST entry
         // (child version overrides the inherited one).
@@ -283,7 +283,7 @@ pub fn build_placeholders(
     paths: &GamePaths,
     game_dir: &Path,
     assets_index: &str,
-    auth: &crate::auth::GameSession,
+    auth: &crate::domain::GameSession,
     launcher_name: &str,
     launcher_version: &str,
     natives_dir: &Path,
@@ -314,7 +314,7 @@ pub fn build_placeholders_with(
     paths: &GamePaths,
     game_dir: &Path,
     assets_index: &str,
-    auth: &crate::auth::GameSession,
+    auth: &crate::domain::GameSession,
     launcher_name: &str,
     launcher_version: &str,
     natives_dir: &Path,

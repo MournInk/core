@@ -16,67 +16,7 @@ pub mod store;
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
-/// The session values substituted into launch arguments.
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct GameSession {
-    /// Player name shown in-game.
-    pub username: String,
-    /// Player UUID (hyphenated lowercase).
-    pub uuid: String,
-    /// Minecraft access token (offline: empty).
-    #[serde(default)]
-    pub access_token: String,
-    /// `msa` or `legacy` (vanilla launcher user type).
-    #[serde(default = "default_user_type")]
-    pub user_type: String,
-    /// Xbox user id (XUID) when signed in with Microsoft.
-    #[serde(default)]
-    pub xuid: Option<String>,
-    /// OAuth client id used for the login (needed by newer arguments).
-    #[serde(default)]
-    pub client_id: String,
-}
-
-impl std::fmt::Debug for GameSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GameSession")
-            .field("username", &self.username)
-            .field("uuid", &self.uuid)
-            .field("access_token", &"[REDACTED]")
-            .field("user_type", &self.user_type)
-            .field("xuid", &self.xuid.as_ref().map(|_| "[REDACTED]"))
-            .field("client_id", &self.client_id)
-            .finish()
-    }
-}
-
-fn default_user_type() -> String {
-    "msa".to_string()
-}
-
-impl GameSession {
-    /// Create the session for a crack/offline account.
-    pub fn offline(username: &str) -> Self {
-        Self {
-            username: username.to_string(),
-            uuid: crate::util::md5::offline_uuid(username),
-            access_token: "0".to_string(),
-            user_type: "legacy".to_string(),
-            xuid: Some(String::new()),
-            client_id: String::new(),
-        }
-    }
-
-    /// Access token placeholder value; offline sessions use a dummy token that
-    /// the game accepts (online-mode=false servers ignore it).
-    pub fn token_for_launch(&self) -> &str {
-        if self.access_token.is_empty() {
-            "0"
-        } else {
-            &self.access_token
-        }
-    }
-}
+pub use crate::domain::GameSession;
 
 /// A persisted account (token + profile).
 #[derive(Clone, Serialize, Deserialize)]

@@ -3,7 +3,7 @@
 use crate::error::{Error, IoContext, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -118,33 +118,7 @@ impl FileStamp {
     }
 }
 
-/// Validate that `rel` is a non-empty relative path with no traversal or drive
-/// components. Both slash styles are treated as separators on every platform.
-pub fn validate_relative_path(rel: &str) -> Result<()> {
-    let invalid = rel.is_empty()
-        || rel.starts_with('/')
-        || rel.starts_with('\\')
-        || rel.contains('\0')
-        || rel
-            .split(['/', '\\'])
-            .any(|part| part == ".." || part.contains(':'));
-    if invalid {
-        return Err(Error::InvalidVersion(format!(
-            "unsafe relative path '{rel}'"
-        )));
-    }
-    Ok(())
-}
-
-/// Validate that `value` is exactly one filesystem path component.
-pub fn validate_path_component(value: &str, label: &str) -> Result<()> {
-    if value.is_empty() || value == "." || value == ".." || value.contains(['/', '\\', ':', '\0']) {
-        return Err(Error::InvalidVersion(format!(
-            "invalid {label} path component '{value}'"
-        )));
-    }
-    Ok(())
-}
+pub use crate::domain::{validate_path_component, validate_relative_path};
 
 /// Join a relative path onto a base path, rejecting traversal and absolute paths.
 ///
@@ -154,9 +128,6 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
     // Normalize separators: zip spec mandates '/', runtime manifests use '/'.
     let mut out = base.to_path_buf();
     for part in rel.split(['/', '\\']) {
-        if part.is_empty() || part == "." {
-            continue;
-        }
         out.push(part);
     }
     Ok(out)
@@ -164,10 +135,8 @@ pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
 
 /// True if `path` is a relative path without traversal components.
 pub fn is_safe_relative(path: &Path) -> bool {
-    !path.is_absolute()
-        && path
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    path.to_str()
+        .is_some_and(|name| validate_relative_path(name).is_ok())
 }
 
 /// Remove a file if it exists, ignoring `NotFound`.

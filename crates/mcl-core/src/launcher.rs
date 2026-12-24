@@ -11,7 +11,7 @@
 //! Everything is `async`; the launcher is `Send + Sync` so it can live in a
 //! `tauri::State` or an `axum` extension.
 
-use crate::auth::GameSession;
+use crate::domain::GameSession;
 use crate::error::{Error, Result};
 pub use crate::install::InstallOptions as InstallOptionsReexport;
 use crate::install::metadata::{MetadataService, VersionDetails};

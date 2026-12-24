@@ -21,6 +21,7 @@
 #![warn(missing_docs)]
 
 pub mod auth;
+pub mod domain;
 pub mod error;
 pub mod install;
 pub mod java;
@@ -34,6 +35,7 @@ pub mod resolve;
 pub mod util;
 pub mod version;
 
+pub use domain::GameSession;
 pub use error::{Error, Result};
 pub use install::InstallOptions;
 pub use launcher::{LaunchOptions, Launcher, LauncherConfig};
