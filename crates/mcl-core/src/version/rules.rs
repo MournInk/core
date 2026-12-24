@@ -251,7 +251,7 @@ pub struct Rule {
     pub os: Option<OsRule>,
     /// Optional feature constraints.
     #[serde(default)]
-    pub features: Option<serde_json::Map<String, serde_json::Value>>,
+    pub features: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 /// Numeric bounds used by `os.versionRange` (newer Mojang metadata, 26.x+).
@@ -310,9 +310,8 @@ impl Rule {
         }
         if let Some(features_req) = &self.features {
             for (key, want) in features_req {
-                let want = want.as_bool().unwrap_or(false);
                 match features.get(key) {
-                    Some(have) if have == want => {}
+                    Some(have) if have == *want => {}
                     // Unknown feature keys must make the rule not match.
                     _ => return false,
                 }

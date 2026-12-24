@@ -86,8 +86,9 @@ impl HttpClient {
         })
     }
 
-    /// The underlying `reqwest` client (for advanced callers, e.g. auth).
-    pub fn reqwest(&self) -> &reqwest::Client {
+    /// Shared connection pool for internal streaming requests.
+    #[cfg(feature = "download")]
+    pub(crate) fn reqwest(&self) -> &reqwest::Client {
         &self.client
     }
 
@@ -135,7 +136,8 @@ impl HttpClient {
     ///
     /// The caller owns the body; used by the download engine which needs to
     /// stream.
-    pub async fn get_response(&self, url: &str) -> Result<reqwest::Response> {
+    #[cfg(feature = "download")]
+    pub(crate) async fn get_response(&self, url: &str) -> Result<reqwest::Response> {
         let mut last_err: Option<String> = None;
         for candidate in self.mirrors.candidates(url, None) {
             match self.client.get(&candidate).send().await {
@@ -155,7 +157,7 @@ impl HttpClient {
     }
 
     /// Send a single request with explicit headers (no mirror rewriting).
-    pub fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
         self.client.request(method, url)
     }
 }

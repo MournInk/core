@@ -34,12 +34,22 @@ pub struct ExitStatus {
     pub signal: bool,
 }
 
+/// A stream of child process output owned by the host.
+pub struct LogReceiver(mpsc::Receiver<LogLine>);
+
+impl LogReceiver {
+    /// Receive the next available line or None when both pipes are closed.
+    pub async fn recv(&mut self) -> Option<LogLine> {
+        self.0.recv().await
+    }
+}
+
 /// A spawned, supervised child process.
 pub struct ChildHandle {
     /// Child handle (needed for `kill`).
-    pub child: tokio::process::Child,
+    child: tokio::process::Child,
     /// Channel of log lines; `None` when the stream ended.
-    pub lines: mpsc::Receiver<LogLine>,
+    pub lines: LogReceiver,
     /// Full command for diagnostics.
     pub spec: CommandSpec,
 }
@@ -108,7 +118,7 @@ pub async fn spawn(spec: CommandSpec, line_capacity: usize) -> Result<ChildHandl
 
     Ok(ChildHandle {
         child,
-        lines: rx,
+        lines: LogReceiver(rx),
         spec,
     })
 }
