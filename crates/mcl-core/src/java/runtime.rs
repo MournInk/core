@@ -291,9 +291,10 @@ pub fn install_path(paths: &GamePaths, component: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    const INDEX: &str = r#"{
+    fn test_index() -> RuntimeIndex {
+        let index = r#"{
       "java-runtime-test": {
-        "mac-os-arm64": {
+        "@host@": {
           "manifest": {
             "bin": {"type": "directory"},
             "bin/java": {"type": "file", "executable": true,
@@ -304,44 +305,41 @@ mod tests {
                 "url": "https://example.invalid/legal"}}},
             "lib/server/libjsig.dylib": {"type": "link", "target": "libjsig.dylib"}
           }
-        },
-        "windows-x64": {"manifest": {}}
+        }
       }
     }"#;
+        index_from_json(&index.replace("@host@", java::runtime_platform_key())).unwrap()
+    }
 
     #[test]
     fn plan_extracts_files_dirs_links() {
-        let index = index_from_json(INDEX).unwrap();
+        let index = test_index();
         let paths = GamePaths::new("/mc");
         let plan = RuntimePlan::build(&index, "java-runtime-test", &paths).unwrap();
-        if java::runtime_platform_key() == "mac-os-arm64" {
-            assert_eq!(plan.downloads.len(), 2);
-            assert_eq!(plan.dirs, vec!["bin"]);
-            assert_eq!(plan.links.len(), 1);
-            assert_eq!(plan.total_bytes, 1244);
-            // `bin/java` is executable; `legal` is not. Order follows manifest order.
-            assert_eq!(plan.downloads.iter().filter(|d| d.executable).count(), 1);
-            assert!(
-                plan.downloads
-                    .iter()
-                    .all(|d| d.dest.starts_with("/mc/mcl/java/java-runtime-test"))
-            );
-        } else {
-            // On other platforms the component has an empty manifest.
-            assert_eq!(plan.downloads.len(), 0);
-        }
+        assert_eq!(plan.downloads.len(), 2);
+        assert_eq!(plan.dirs, vec!["bin"]);
+        assert_eq!(plan.links.len(), 1);
+        assert_eq!(plan.total_bytes, 1244);
+        // `bin/java` is executable; `legal` is not. Order follows manifest order.
+        assert_eq!(plan.downloads.iter().filter(|d| d.executable).count(), 1);
+        assert!(
+            plan.downloads
+                .iter()
+                .all(|d| d.dest.starts_with("/mc/mcl/java/java-runtime-test"))
+        );
     }
 
     #[test]
     fn platform_filtering() {
-        let index = index_from_json(INDEX).unwrap();
-        let all = available_runtimes(&index, &GamePaths::new("/mc"));
-        assert_eq!(all.len(), 1);
-        let key = java::runtime_platform_key();
-        assert_eq!(
-            all[0].available,
-            index["java-runtime-test"].contains_key(key)
-        );
+        let mut index = test_index();
+        let paths = GamePaths::new("/mc");
+        assert!(available_runtimes(&index, &paths)[0].available);
+        index.get_mut("java-runtime-test").unwrap().clear();
+        assert!(!available_runtimes(&index, &paths)[0].available);
+        assert!(matches!(
+            RuntimePlan::build(&index, "java-runtime-test", &paths),
+            Err(Error::JavaNotFound(_))
+        ));
     }
 
     #[test]
@@ -364,7 +362,7 @@ mod tests {
 
     #[test]
     fn describe_plan() {
-        let index = index_from_json(INDEX).unwrap();
+        let index = test_index();
         let plan = RuntimePlan::build(&index, "java-runtime-test", &GamePaths::new("/mc")).unwrap();
         let text = describe(&plan);
         assert!(text.contains("java-runtime-test"));

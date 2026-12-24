@@ -458,7 +458,9 @@ async fn test_install_and_launch_plan() {
                 // Create a fake JDK on the fly.
                 let fake = dir.path().join("fakejdk");
                 std::fs::create_dir_all(fake.join("bin")).unwrap();
-                let java = fake.join("bin/java");
+                let java = fake
+                    .join("bin")
+                    .join(format!("java{}", std::env::consts::EXE_SUFFIX));
                 std::fs::write(&java, "#!/bin/sh\nexit 0\n").unwrap();
                 #[cfg(unix)]
                 {
@@ -511,7 +513,7 @@ async fn test_install_and_launch_plan() {
         .map(|i| spec.args[i + 1].clone())
         .expect("classpath argument");
     assert!(cp.contains("lib-1.0.jar"));
-    assert!(cp.ends_with("versions/test-1.0/test-1.0.jar"));
+    assert!(cp.ends_with(paths.version_jar("test-1.0").to_str().unwrap()));
 
     // ---- Inherited loader version ---------------------------------------
     let child_details = launcher
