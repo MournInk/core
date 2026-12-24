@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.DS_Store
+Cargo.lock.orig
+# verifier probe crate build output
+docs/verify/probes/target
+/.mcl-refactor/
+/docs/analysis/
+/docs/bench-results.json

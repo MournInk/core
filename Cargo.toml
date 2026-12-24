@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = ["crates/mcl-core", "crates/mcl-cli", "crates/mcl-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["MCL Core Contributors"]
+description = "An extremely fast Minecraft launcher core written in Rust."
+repository = "https://github.com/MournInk/core"
+
+[workspace.dependencies]
+# Async runtime + IO
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "fs",
+    "io-util",
+    "sync",
+    "time",
+    "process",
+    "net",
+] }
+# HTTP/1.1 + HTTP/2 client with the platform TLS stack (works behind OS trust settings)
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "gzip",
+    "stream",
+    "native-tls",
+] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Errors
+thiserror = "2"
+# Hashing (SHA-1 for Mojang/Forge checksums)
+sha1 = "0.10"
+# Streaming decompression for the built-in zip reader (natives, jars)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1
