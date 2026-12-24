@@ -5,7 +5,7 @@
 //! written, so tokens are never world-readable even for a moment.
 
 use crate::auth::Account;
-use crate::error::{IoContext, Result};
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -98,6 +98,7 @@ impl AccountStore {
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
+        use crate::error::IoContext;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         crate::util::fs::ensure_parent(path)?;
