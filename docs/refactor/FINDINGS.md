@@ -4,16 +4,16 @@ The original blocking and high-priority identifiers are preserved. M01–M18 sep
 
 | ID | Priority | Required outcome | Tasks | Evidence |
 |---|---|---|---|---|
-| B1 | P0 | CI benchmark selects the named binary and exits successfully | R01.01 | Open |
+| B1 | P0 | CI benchmark selects the named binary and exits successfully | R01.01 | e16bfdb, Actions 51647323079 and 51648336822 passed all three OS jobs |
 | B2 | P1 | Legacy and modern natives work on real 1.21.11 and 26.3 launches | R03.05, R11.07 | Open |
 | H1 | P1 | Invalid account JSON survives reads and failed saves | R08.02 | Open |
 | H2 | P1 | Windows account permissions match documented protection | R08.02 | Open |
 | H3 | P1 | MINECRAFT_JAR points to the vanilla client | R09.06 | Open |
 | H4 | P1 | Ordinary ModLauncher output raises no crash event | R10.04 | Open |
-| H5 | P1 | Rule timings trace to the measured revision or are removed | R00.03 | Open |
-| H6 | P1 | Warm validation timings and speed ratios share a source or are removed | R00.03 | Open |
-| H7 | P1 | Metadata throughput claims trace to samples or are removed | R00.03 | Open |
-| H8 | P1 | An ignored resume range restarts cleanly | R05.05 | Open |
+| H5 | P1 | Rule timings trace to the measured revision or are removed | R00.03 | 12d4c8a removed historical timings, fcf8d5e measured rules.evaluate_3 |
+| H6 | P1 | Warm validation timings and speed ratios share a source or are removed | R00.03 | 12d4c8a removed conflicting ratios, fcf8d5e measured both validation paths |
+| H7 | P1 | Metadata throughput claims trace to samples or are removed | R00.03 | 12d4c8a removed mixed sources, fcf8d5e measured the metadata fixtures |
+| H8 | P1 | An ignored resume range restarts cleanly | R05.05 | e1028e3 resumed and ignored-range regression, Actions 51648336822 |
 | H9 | P1 | Fabric quick start uses an installed profile ID | R00.03, R10.06 | Open |
 | M01 | P2 | Range bounds and Content-Range are checked | R05.04 | Open |
 | M02 | P2 | Segment requests consume global and host permits | R05.03 | Open |
