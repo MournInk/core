@@ -128,7 +128,7 @@ impl HttpClient {
     /// Fetch and parse JSON, trying mirrors in order.
     pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
         let bytes = self.get_bytes(url).await?;
-        serde_json::from_slice(&bytes).map_err(Error::Json)
+        serde_json::from_slice(&bytes).map_err(Error::from)
     }
 
     /// Perform a GET and return the raw response (mirror + retry applied).

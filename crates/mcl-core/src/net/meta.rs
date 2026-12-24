@@ -176,7 +176,7 @@ impl MetaCache {
                         message: format!("HTTP {}", resp.status()),
                     });
                 }
-                Err(e) => last_err = Some(Error::Http(e)),
+                Err(e) => last_err = Some(Error::from(e)),
             }
         }
 

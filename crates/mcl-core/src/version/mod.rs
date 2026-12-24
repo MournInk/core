@@ -27,12 +27,12 @@ pub const VERSION_MANIFEST_URL: &str =
 
 /// Parse a version manifest from bytes.
 pub fn parse_manifest(data: &[u8]) -> Result<VersionManifest> {
-    serde_json::from_slice(data).map_err(Error::Json)
+    serde_json::from_slice(data).map_err(Error::from)
 }
 
 /// Parse a version JSON from bytes.
 pub fn parse_version(data: &[u8]) -> Result<VersionJson> {
-    serde_json::from_slice(data).map_err(Error::Json)
+    serde_json::from_slice(data).map_err(Error::from)
 }
 
 /// One entry of an asset index (`objects` map).
@@ -60,5 +60,5 @@ pub struct AssetIndex {
 
 /// Parse an asset index from bytes.
 pub fn parse_asset_index(data: &[u8]) -> Result<AssetIndex> {
-    serde_json::from_slice(data).map_err(Error::Json)
+    serde_json::from_slice(data).map_err(Error::from)
 }

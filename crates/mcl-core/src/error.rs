@@ -21,11 +21,11 @@ pub enum Error {
 
     /// HTTP request failed.
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] HttpFailure),
 
     /// JSON (de)serialization failed.
     #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(#[source] Box<dyn std::error::Error + Send + Sync>),
 
     /// A downloaded file did not match its expected checksum.
     #[error("checksum mismatch for {}: expected {expected}, got {actual}", path.display())]
@@ -84,6 +84,53 @@ pub enum Error {
     Other(String),
 }
 
+/// HTTP failure with transport-independent status and retry information.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct HttpFailure {
+    status: Option<u16>,
+    transient: bool,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl HttpFailure {
+    /// HTTP status, if the server returned one.
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    /// Whether a bounded retry can succeed without changing the request.
+    pub fn is_transient(&self) -> bool {
+        self.transient
+    }
+}
+
+pub(crate) fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502..=504)
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        let status = error.status().map(|status| status.as_u16());
+        let transient = match status {
+            Some(code) => retryable_status(code),
+            None => error.is_timeout() || error.is_connect() || error.is_body(),
+        };
+        Self::Http(HttpFailure {
+            status,
+            transient,
+            source: Box::new(error.without_url()),
+        })
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(Box::new(error))
+    }
+}
+
 impl Error {
     /// Attach a path to an [`std::io::Error`].
     pub fn io(path: impl AsRef<Path>, source: std::io::Error) -> Self {
@@ -101,7 +148,7 @@ impl Error {
     /// True when the error is transient (network / timeout) and worth retrying.
     pub fn is_transient(&self) -> bool {
         match self {
-            Error::Http(e) => e.is_timeout() || e.is_connect() || e.is_request(),
+            Error::Http(e) => e.is_transient(),
             Error::Download { .. } => true,
             _ => false,
         }
@@ -118,5 +165,40 @@ impl<T> IoContext<T> for std::result::Result<T, std::io::Error> {
     #[inline]
     fn with_path(self, path: impl AsRef<Path>) -> Result<T> {
         self.map_err(|e| Error::io(path, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn invalid_documents_keep_the_parse_cause() {
+        let err = crate::version::parse_version(b"{").unwrap_err();
+        assert!(matches!(err, Error::Json(_)));
+        assert!(err.source().is_some());
+        assert!(!err.is_transient());
+    }
+
+    #[test]
+    fn classify_response_before_retrying() {
+        for status in [400, 401, 403, 404, 416, 501, 505] {
+            assert!(!retryable_status(status));
+        }
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(retryable_status(status));
+        }
+    }
+
+    #[test]
+    fn builder_errors_are_permanent_and_retain_a_source() {
+        let err = reqwest::Client::new()
+            .get("invalid url")
+            .build()
+            .unwrap_err();
+        let err = Error::from(err);
+        assert!(!err.is_transient());
+        assert!(err.source().unwrap().source().is_some());
     }
 }

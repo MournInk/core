@@ -42,7 +42,7 @@ pub fn component_dir(paths: &GamePaths, component: &str) -> PathBuf {
 /// Fetch and parse the runtime index (cached on disk by the caller's MetaCache in
 /// the [`Provisioner`]).
 pub fn parse_index(bytes: &[u8]) -> Result<RuntimeIndex> {
-    serde_json::from_slice(bytes).map_err(Error::Json)
+    serde_json::from_slice(bytes).map_err(Error::from)
 }
 
 /// A parsed plan for installing one runtime component.

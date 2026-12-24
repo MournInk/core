@@ -74,7 +74,7 @@ pub async fn list_loaders(http: &HttpClient, mc: &str, quilt: bool) -> Result<Ve
         return Ok(out);
     }
     // Fall back to the flat `[{version, stable}]` shape.
-    let mut list: Vec<LoaderVersion> = serde_json::from_slice(&bytes).map_err(Error::Json)?;
+    let mut list: Vec<LoaderVersion> = serde_json::from_slice(&bytes).map_err(Error::from)?;
     list.sort_by(|a, b| b.version.cmp(&a.version));
     Ok(list)
 }
