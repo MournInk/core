@@ -5,7 +5,9 @@
 //! millions of times.
 
 pub mod fs;
+#[cfg(feature = "verify")]
 pub mod hash;
 pub mod md5;
 pub mod time;
+#[cfg(feature = "archive")]
 pub mod zip;

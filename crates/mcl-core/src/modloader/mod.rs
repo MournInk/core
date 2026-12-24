@@ -21,7 +21,9 @@
 //! need `tools.jar`-era processors run through the *installer's* own JVM, which is
 //! the slow path; the comparison text is in `docs/protocols.md`.
 
+#[cfg(any(feature = "fabric", feature = "quilt"))]
 pub mod fabric;
+#[cfg(any(feature = "forge", feature = "neoforge"))]
 pub mod forge;
 
 use crate::error::Result;
@@ -114,9 +116,23 @@ pub async fn install(
     request: &LoaderInstallRequest,
 ) -> Result<LoaderInstallResult> {
     match request.kind {
+        #[cfg(feature = "fabric")]
         LoaderKind::Fabric => fabric::install(http, paths, progress, request, false).await,
+        #[cfg(feature = "quilt")]
         LoaderKind::Quilt => fabric::install(http, paths, progress, request, true).await,
+        #[cfg(feature = "forge")]
         LoaderKind::Forge => forge::install(http, paths, progress, request, false).await,
+        #[cfg(feature = "neoforge")]
         LoaderKind::NeoForge => forge::install(http, paths, progress, request, true).await,
+        #[cfg(not(all(
+            feature = "fabric",
+            feature = "quilt",
+            feature = "forge",
+            feature = "neoforge"
+        )))]
+        kind => Err(crate::Error::Unsupported(format!(
+            "{} support is disabled",
+            kind.as_str()
+        ))),
     }
 }

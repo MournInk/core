@@ -1,6 +1,6 @@
 //! Launcher semantics and regression cases. See docs/protocols.md.
 
-use mcl_core::auth::GameSession;
+use mcl_core::GameSession;
 use mcl_core::install::plan::{InstallPlan, ItemKind};
 use mcl_core::launch::command::{self, JavaOptions};
 use mcl_core::paths::GamePaths;

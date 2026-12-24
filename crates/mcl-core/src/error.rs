@@ -106,10 +106,12 @@ impl HttpFailure {
     }
 }
 
+#[cfg(feature = "http")]
 pub(crate) fn retryable_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502..=504)
 }
 
+#[cfg(feature = "http")]
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         let status = error.status().map(|status| status.as_u16());
@@ -181,6 +183,7 @@ mod tests {
         assert!(!err.is_transient());
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn classify_response_before_retrying() {
         for status in [400, 401, 403, 404, 416, 501, 505] {
@@ -191,6 +194,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn builder_errors_are_permanent_and_retain_a_source() {
         let err = reqwest::Client::new()

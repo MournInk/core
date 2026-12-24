@@ -14,10 +14,12 @@
 //! launcher memo is invalidated explicitly via `Launcher::invalidate_java_cache`.
 
 use crate::error::{Error, Result};
+#[cfg(feature = "java-runtime")]
 pub mod runtime;
 
 use crate::util::fs::FileStamp;
 
+#[cfg(feature = "java-runtime")]
 pub use runtime::{Provisioner, RuntimePlan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

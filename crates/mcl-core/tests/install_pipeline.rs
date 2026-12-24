@@ -12,7 +12,7 @@
 //! 4. launch plan: classpath order, natives extraction, placeholders, log4j;
 //! 5. inherited (loader-style) version merges with the parent.
 
-use mcl_core::auth::GameSession;
+use mcl_core::GameSession;
 use mcl_core::install::InstallOptions;
 use mcl_core::launch::command::{self, JavaOptions};
 use mcl_core::net::mirror::Mirrors;

@@ -9,7 +9,7 @@
 //! This example proves that the whole pipeline is usable from ~60 lines of
 //! application code: no assumptions about UI, no global state.
 
-use mcl_core::auth::GameSession;
+use mcl_core::GameSession;
 use mcl_core::install::InstallOptions;
 use mcl_core::progress::{ProgressEvent, ProgressSink};
 use mcl_core::{LaunchOptions, Launcher, LauncherConfig};

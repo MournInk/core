@@ -450,6 +450,12 @@ impl Launcher {
     }
 
     /// Install a mod loader (Fabric/Quilt/Forge/NeoForge).
+    #[cfg(any(
+        feature = "fabric",
+        feature = "quilt",
+        feature = "forge",
+        feature = "neoforge"
+    ))]
     pub async fn install_loader(
         &self,
         request: &crate::modloader::LoaderInstallRequest,

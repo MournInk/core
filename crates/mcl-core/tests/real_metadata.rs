@@ -70,7 +70,7 @@ fn real_arguments_expand_without_unknown_placeholders() {
     let json = version::parse_version(&fixture("version.json")).unwrap();
     let resolved = version::merge_chain(&[("26.3".to_string(), json)]).unwrap();
     let paths = GamePaths::new("/mc");
-    let session = mcl_core::auth::GameSession::offline("Steve");
+    let session = mcl_core::GameSession::offline("Steve");
     let platform = Platform::new(
         version::rules::OsName::Osx,
         version::rules::Arch::Arm64,
@@ -193,7 +193,7 @@ fn rules_filter_by_platform() {
             &paths,
             &paths.root,
             "26.3",
-            &mcl_core::auth::GameSession::offline("Steve"),
+            &mcl_core::GameSession::offline("Steve"),
             "mcl-core",
             "0.1.0",
             &paths.natives_dir(),
@@ -209,7 +209,7 @@ fn rules_filter_by_platform() {
             &paths,
             &paths.root,
             "26.3",
-            &mcl_core::auth::GameSession::offline("Steve"),
+            &mcl_core::GameSession::offline("Steve"),
             "mcl-core",
             "0.1.0",
             &paths.natives_dir(),

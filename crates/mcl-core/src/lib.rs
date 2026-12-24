@@ -1,33 +1,33 @@
-//! MCL Core — a complete, extremely fast Minecraft: Java Edition launcher core.
+//! Minecraft Java Edition launcher services for Rust hosts.
 //!
-//! # Design goals
-//!
-//! * **Complete**: version metadata, rule/argument evaluation, inheritance, library
-//!   resolution, natives extraction, asset indices (objects / virtual / legacy),
-//!   Log4j configuration, Java runtime discovery and Mojang runtime provisioning,
-//!   Microsoft / offline authentication, mod-loader installation (Fabric, Quilt,
-//!   Forge, NeoForge) and process supervision.
-//! * **Fast**: a streaming downloader with connection reuse, adaptive segmented
-//!   range requests and hash-on-write; a persistent validation cache that makes
-//!   warm re-verification a single `stat` per file; borrowed JSON parsing; and
-//!   lock-free progress accounting.
-//! * **Portable**: Windows, macOS (Intel & Apple Silicon) and Linux.
-//!
-//! The public entry point is [`Launcher`], which bundles paths, networking and the
-//! download engine. Lower-level modules ([`version`], [`install`], [`launch`],
-//! [`net`]) are public so that front-ends can build custom flows.
+//! The minimal build includes metadata, rules, version resolution and launch inputs.
+//! The default feature set also provides the Launcher facade, installation, account,
+//! runtime, loader and process services. See the workspace migration guide for
+//! individual capabilities.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "auth")]
 pub mod auth;
 pub mod domain;
 pub mod error;
+#[cfg(feature = "install")]
 pub mod install;
+#[cfg(feature = "java")]
 pub mod java;
+#[cfg(feature = "launch")]
 pub mod launch;
+#[cfg(feature = "launcher")]
 pub mod launcher;
+#[cfg(any(
+    feature = "fabric",
+    feature = "quilt",
+    feature = "forge",
+    feature = "neoforge"
+))]
 pub mod modloader;
+#[cfg(feature = "http")]
 pub mod net;
 pub mod paths;
 pub mod progress;
@@ -37,7 +37,9 @@ pub mod version;
 
 pub use domain::GameSession;
 pub use error::{Error, Result};
+#[cfg(feature = "install")]
 pub use install::InstallOptions;
+#[cfg(feature = "launcher")]
 pub use launcher::{LaunchOptions, Launcher, LauncherConfig};
 pub use progress::{Progress, ProgressSink};
 
