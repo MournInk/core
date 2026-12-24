@@ -27,4 +27,6 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       - name: Benchmarks (smoke)
+        env:
+          MCL_BENCH_SAMPLES: "1"
         run: cargo run --locked -p mcl-bench --release --bin mcl-bench

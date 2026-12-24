@@ -16,3 +16,9 @@ Use the same machine, release profile, Rust toolchain, fixture sizes, cache poli
 | Async responsiveness | Lower scheduling delay | Same work and runtime threads |
 
 Retain changes with repeatable gains or measured resource improvements. Report misses and variance alongside gains. Keep smoke runs separate from performance comparisons.
+
+## Local reproduction
+
+Build with `cargo build --locked --release -p mcl-bench --bins` and run `target/release/mcl-bench` from a clean checkout immediately after the build. The report records the checkout at execution time. MCL_BENCH_SAMPLES defaults to five measured suites after one warmup. One sample selects CI smoke mode. Use MCL_BENCH_DELAY_MS for the loopback server delay per response and MCL_BENCH_OUTPUT for the JSON destination. The default is an ignored local benchmarks file. The traffic field counts scheduled HTTP payload bytes, excluding headers. Record delivered bytes separately in interruption tests.
+
+Measure process resources with the platform time utility. Run the separate alloc-probe binary for allocator events. Allocation instrumentation perturbs elapsed time. Capture raw values and the Git revision together.

@@ -5,8 +5,9 @@
 //! benchmarks use an in-process HTTP/1.1 server with Range support, so the numbers
 //! measure *MCL* rather than the internet.
 //!
-//! A human-readable table is printed and a JSON document is written to
-//! `docs/bench-results.json` for the performance report.
+//! Set MCL_BENCH_SAMPLES, MCL_BENCH_DELAY_MS and MCL_BENCH_OUTPUT to reproduce a run.
+
+mod report;
 
 use mcl_core::net::download::{DownloadConfig, DownloadTask, Downloader};
 use mcl_core::net::http::{HttpClient, HttpConfig};
@@ -14,6 +15,7 @@ use mcl_core::progress::Progress;
 use std::io::{Seek, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -25,6 +27,7 @@ use tokio::net::TcpListener;
 #[derive(Default)]
 struct Results {
     rows: Vec<Row>,
+    traffic: Vec<serde_json::Value>,
 }
 
 struct Row {
@@ -81,30 +84,6 @@ impl Results {
             );
         }
         println!();
-    }
-
-    fn json(&self) -> String {
-        let rows: Vec<String> = self
-            .rows
-            .iter()
-            .map(|r| {
-                format!(
-                    "    {{\"name\":\"{}\",\"value\":{:.3},\"unit\":\"{}\",\"throughput_bps\":{},\"note\":\"{}\"}}",
-                    r.name,
-                    r.value,
-                    r.unit,
-                    r.throughput
-                        .map(|t| format!("{t:.1}"))
-                        .unwrap_or_else(|| "null".into()),
-                    r.note.replace('"', "'")
-                )
-            })
-            .collect();
-        format!(
-            "{{\n  \"generated\": \"{}\",\n  \"rows\": [\n{}\n  ]\n}}\n",
-            mcl_core::util::time::rfc3339_now(),
-            rows.join(",\n")
-        )
     }
 }
 
@@ -394,16 +373,17 @@ fn bench_validation(results: &mut Results) {
         })
         .collect();
     let start = Instant::now();
-    for t in &tasks {
-        assert!(validator.force_check(t).unwrap());
-    }
+    let valid = tasks
+        .iter()
+        .filter(|t| validator.force_check(t).unwrap())
+        .count();
     let cold = start.elapsed().as_secs_f64();
+    assert_eq!(valid, tasks.len());
     validator.persist().unwrap();
     let start = Instant::now();
-    for t in &tasks {
-        assert!(validator.check(t).unwrap());
-    }
+    let valid = tasks.iter().filter(|t| validator.check(t).unwrap()).count();
     let warm = start.elapsed().as_secs_f64();
+    assert_eq!(valid, tasks.len());
     results.row(
         "validate.2000_cold_hash",
         "ms",
@@ -416,12 +396,16 @@ fn bench_validation(results: &mut Results) {
         "ms",
         warm * 1000.0,
         None,
-        format!("{:.0}× faster than cold", cold / warm.max(1e-9)),
+        "primed validation cache",
     );
 }
 
 /// Minimal HTTP/1.1 server supporting Range requests, for the download benchmark.
-async fn spawn_mock_server(files: Vec<(String, Vec<u8>)>) -> (String, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_server(
+    files: Vec<(String, Vec<u8>)>,
+    sent: Arc<AtomicU64>,
+    delay_ms: u64,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let files = Arc::new(files);
@@ -431,6 +415,7 @@ async fn spawn_mock_server(files: Vec<(String, Vec<u8>)>) -> (String, tokio::tas
                 break;
             };
             let files = files.clone();
+            let sent = sent.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let mut read = 0usize;
@@ -473,7 +458,7 @@ async fn spawn_mock_server(files: Vec<(String, Vec<u8>)>) -> (String, tokio::tas
                         .await;
                     return;
                 };
-                let (status, slice) = match range {
+                let (status, slice, content_range) = match range {
                     Some(r) => {
                         let mut it = r.split('-');
                         let start: usize = it.next().unwrap_or("0").trim().parse().unwrap_or(0);
@@ -485,17 +470,26 @@ async fn spawn_mock_server(files: Vec<(String, Vec<u8>)>) -> (String, tokio::tas
                         if start > end {
                             return;
                         }
-                        ("206 Partial Content", &data[start..=end])
+                        (
+                            "206 Partial Content",
+                            &data[start..=end],
+                            format!("Content-Range: bytes {start}-{end}/{}\r\n", data.len()),
+                        )
                     }
-                    None => ("200 OK", &data[..]),
+                    None => ("200 OK", &data[..], String::new()),
                 };
                 let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\n{content_range}Content-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
                     slice.len()
                 );
+                if delay_ms != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
                 if socket.write_all(header.as_bytes()).await.is_err() {
                     return;
                 }
+                // Count payload selected by the server, independent of the downloader report.
+                sent.fetch_add(slice.len() as u64, Ordering::Relaxed);
                 for chunk in slice.chunks(256 * 1024) {
                     if socket.write_all(chunk).await.is_err() {
                         return;
@@ -508,13 +502,14 @@ async fn spawn_mock_server(files: Vec<(String, Vec<u8>)>) -> (String, tokio::tas
     (format!("http://{addr}"), handle)
 }
 
-async fn bench_download(results: &mut Results) {
+async fn bench_download(results: &mut Results, delay_ms: u64) {
     let mut files = Vec::new();
     for i in 0..64 {
         let name = format!("f{i}.bin");
         files.push((name, vec![(i % 251) as u8; 2 * 1024 * 1024]));
     }
-    let (base, server) = spawn_mock_server(files.clone()).await;
+    let sent = Arc::new(AtomicU64::new(0));
+    let (base, server) = spawn_mock_server(files.clone(), sent.clone(), delay_ms).await;
     let dir = tempfile::tempdir().unwrap();
     let http = HttpClient::new(HttpConfig {
         mirrors: mcl_core::net::mirror::Mirrors::official(),
@@ -551,6 +546,14 @@ async fn bench_download(results: &mut Results) {
         let report = d.download_all(tasks).await.unwrap();
         let secs = start.elapsed().as_secs_f64();
         assert_eq!(report.files, 64);
+        let served = sent.swap(0, Ordering::Relaxed);
+        let expected = files.iter().map(|(_, data)| data.len() as u64).sum::<u64>();
+        assert_eq!(report.bytes, expected);
+        assert!(served >= expected);
+        results.traffic.push(serde_json::json!({
+            "name": label, "payload_bytes": expected, "scheduled_body_bytes": served,
+            "repeated_body_bytes": served - expected,
+        }));
         results.row(
             label,
             "MiB/s",
@@ -563,6 +566,7 @@ async fn bench_download(results: &mut Results) {
         }
     }
     server.abort();
+    let _ = server.await;
 }
 
 fn bench_storage(results: &mut Results) {
@@ -686,34 +690,46 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-#[tokio::main]
-async fn main() {
-    println!("MCL Core benchmark suite v{}", mcl_core::VERSION);
-    println!(
-        "platform: {} {} / {}",
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        mcl_core::java::runtime_platform_key()
-    );
+async fn suite(delay_ms: u64) -> Results {
     let mut results = Results::default();
-
     bench_json(&mut results);
     bench_metadata(&mut results);
     bench_hashing(&mut results);
     bench_validation(&mut results);
     bench_storage(&mut results);
     bench_zip(&mut results);
-    bench_download(&mut results).await;
+    bench_download(&mut results, delay_ms).await;
+    results
+}
 
-    results.print();
-
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/bench-results.json");
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let count = std::env::var("MCL_BENCH_SAMPLES")
+        .unwrap_or_else(|_| "5".into())
+        .parse::<std::num::NonZeroUsize>()?
+        .get();
+    let delay_ms = std::env::var("MCL_BENCH_DELAY_MS")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let out = std::env::var_os("MCL_BENCH_OUTPUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| benches_dir().join("../../.mcl-refactor/benchmarks/latest.json"));
+    let warmups = usize::from(count > 1);
+    if warmups > 0 {
+        suite(delay_ms).await;
+    }
+    let mut runs = Vec::new();
+    for round in 1..=count {
+        println!("MCL Core {} sample {round}/{count}", mcl_core::VERSION);
+        let run = suite(delay_ms).await;
+        run.print();
+        runs.push(run);
+    }
+    let report = report::report(&runs, warmups, delay_ms);
     if let Some(parent) = out.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-    if let Err(e) = std::fs::write(&out, results.json()) {
-        eprintln!("warning: could not write {}: {e}", out.display());
-    } else {
-        println!("raw results written to {}", out.display());
-    }
+    std::fs::write(&out, serde_json::to_vec_pretty(&report)?)?;
+    println!("Results written to {}", out.display());
+    Ok(())
 }
