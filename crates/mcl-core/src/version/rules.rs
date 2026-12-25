@@ -265,16 +265,52 @@ pub struct VersionRange {
     pub max: Option<String>,
 }
 
+/// A version expression compiled once when metadata is loaded.
+#[derive(Debug, Clone)]
+pub struct VersionPattern(std::sync::Arc<regex::Regex>);
+
+impl std::str::FromStr for VersionPattern {
+    type Err = crate::Error;
+
+    fn from_str(pattern: &str) -> crate::Result<Self> {
+        regex::Regex::new(pattern)
+            .map(|regex| Self(regex.into()))
+            .map_err(|err| {
+                crate::Error::InvalidVersion(format!("invalid os.version pattern: {err}"))
+            })
+    }
+}
+
+impl VersionPattern {
+    /// Original pattern as written in the version document.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Serialize for VersionPattern {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for VersionPattern {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// The `os` object inside a rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsRule {
     /// `windows` | `osx` | `linux`
     #[serde(default)]
     pub name: Option<String>,
-    /// Mojang writes either an exact version or a regex-ish string; treated as a
-    /// prefix/exact match unless it contains regex metacharacters.
+    /// Validated expression applied to the supplied OS version.
     #[serde(default)]
-    pub version: Option<String>,
+    pub version: Option<VersionPattern>,
     /// `x86` | `x86_64` | `arm64` | `arm`
     #[serde(default)]
     pub arch: Option<String>,
@@ -298,7 +334,7 @@ impl Rule {
                 }
             }
             if let Some(version) = &os.version {
-                if !version_matches(version, &platform.os_version) {
+                if !version.0.is_match(&platform.os_version) {
                     return false;
                 }
             }
@@ -335,25 +371,6 @@ pub fn rules_allow(rules: &[Rule], platform: &Platform, features: &Features) -> 
     allowed
 }
 
-/// Match an `os.version` pattern against the actual version.
-///
-/// Mojang's spec technically allows regexes, but in practice the values are
-/// either exact (`10.0`) or a simple prefix (`^10\.`). We implement a tiny regex
-/// subset — `^`, `$`, `\.`, `\d`, `\w`, `.`, `*`, `+`, `?`, alternation-free
-/// character classes are not needed by any known version JSON — and fall back to
-/// prefix matching.
-fn version_matches(pattern: &str, actual: &str) -> bool {
-    // Fast path: a pattern with *no* regex metacharacters at all is a literal
-    // substring search, which is exactly what an unanchored regex would do.
-    // Note `.` counts as a metacharacter, so "10.0" must NOT take this path.
-    if !pattern.contains([
-        '.', '^', '$', '\\', '*', '+', '?', '[', '(', ')', '|', '{', '}',
-    ]) {
-        return actual.contains(pattern);
-    }
-    regex_lite(pattern, actual)
-}
-
 /// Parse a dotted version into numeric components (`1.8.0_402` → `[1, 8, 0, 402]`).
 fn version_key(v: &str) -> Vec<u64> {
     let mut out: Vec<u64> = v
@@ -382,174 +399,6 @@ fn version_in_range(actual: &str, range: &VersionRange) -> bool {
         }
     }
     true
-}
-
-/// Minimal backtracking regex matcher supporting `^ $ . \d \w \s \* \+ \?`.
-fn regex_lite(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let anchored_start = p.first() == Some(&'^');
-    let anchored_end = p.last() == Some(&'$');
-    let ps = if anchored_start { 1 } else { 0 };
-    let pe = if anchored_end { p.len() - 1 } else { p.len() };
-
-    fn match_here(p: &[char], t: &[char]) -> bool {
-        if p.is_empty() {
-            return true;
-        }
-        // Quantifier on the next token?
-        if p.len() >= 2 && p[1] == '*' {
-            return match_star(p[0], &p[2..], t);
-        }
-        if p.len() >= 2 && p[1] == '+' {
-            if t.is_empty() || !atom_matches(p[0], t[0]) {
-                return false;
-            }
-            return match_star(p[0], &p[2..], &t[1..]);
-        }
-        if p.len() >= 2 && p[1] == '?' {
-            if !t.is_empty() && atom_matches(p[0], t[0]) && match_here(&p[2..], &t[1..]) {
-                return true;
-            }
-            return match_here(&p[2..], t);
-        }
-        if t.is_empty() {
-            return false;
-        }
-        if atom_matches(p[0], t[0]) {
-            return match_here(&p[1..], &t[1..]);
-        }
-        false
-    }
-
-    fn match_star(atom: char, rest: &[char], t: &[char]) -> bool {
-        if match_here(rest, t) {
-            return true;
-        }
-        let mut i = 0;
-        while i < t.len() && atom_matches(atom, t[i]) {
-            i += 1;
-            if match_here(rest, &t[i..]) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn atom_matches(atom: char, c: char) -> bool {
-        match atom {
-            '.' => true,
-            '\\' => true,
-            _ => atom == c,
-        }
-    }
-
-    // Expand simple escapes into "any digit/word/space" predicates by rewriting.
-    let mut expanded: Vec<Pred> = Vec::with_capacity(pe - ps);
-    let mut i = ps;
-    while i < pe {
-        let c = p[i];
-        if c == '\\' && i + 1 < pe {
-            let n = p[i + 1];
-            expanded.push(match n {
-                'd' => Pred::Digit,
-                'w' => Pred::Word,
-                's' => Pred::Space,
-                '.' => Pred::Char('.'),
-                '^' => Pred::Char('^'),
-                '$' => Pred::Char('$'),
-                other => Pred::Char(other),
-            });
-            i += 2;
-            continue;
-        }
-        // An unescaped '.' is a wildcard; an escaped one is a literal dot.
-        expanded.push(if c == '.' { Pred::Any } else { Pred::Char(c) });
-        i += 1;
-    }
-
-    fn run(preds: &[Pred], text: &[char], require_end: bool) -> bool {
-        if preds.is_empty() {
-            // A `$` anchor means the whole string must be consumed.
-            return !require_end || text.is_empty();
-        }
-        // Handle quantifiers over predicates.
-        if preds.len() >= 2 {
-            match preds[1] {
-                Pred::Char('*') => return run_star(&preds[0], &preds[2..], text, require_end),
-                Pred::Char('+') => {
-                    if text.is_empty() || !preds[0].matches(text[0]) {
-                        return false;
-                    }
-                    return run_star(&preds[0], &preds[2..], &text[1..], require_end);
-                }
-                Pred::Char('?') => {
-                    if !text.is_empty()
-                        && preds[0].matches(text[0])
-                        && run(&preds[2..], &text[1..], require_end)
-                    {
-                        return true;
-                    }
-                    return run(&preds[2..], text, require_end);
-                }
-                _ => {}
-            }
-        }
-        if text.is_empty() {
-            return false;
-        }
-        preds[0].matches(text[0]) && run(&preds[1..], &text[1..], require_end)
-    }
-
-    fn run_star(atom: &Pred, rest: &[Pred], text: &[char], require_end: bool) -> bool {
-        if run(rest, text, require_end) {
-            return true;
-        }
-        let mut i = 0;
-        while i < text.len() && atom.matches(text[i]) {
-            i += 1;
-            if run(rest, &text[i..], require_end) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[derive(Clone, Copy)]
-    enum Pred {
-        /// Unescaped `.` — any single character.
-        Any,
-        Char(char),
-        Digit,
-        Word,
-        Space,
-    }
-
-    impl Pred {
-        fn matches(&self, c: char) -> bool {
-            match self {
-                Pred::Any => true,
-                Pred::Char(p) => *p == c,
-                Pred::Digit => c.is_ascii_digit(),
-                Pred::Word => c.is_ascii_alphanumeric() || c == '_',
-                Pred::Space => c.is_whitespace(),
-            }
-        }
-    }
-
-    let _ = (match_here, match_star, atom_matches); // keep the simpler helpers unused-safe
-    // Unanchored regexes search (`find`), anchored ones require a prefix;
-    // `$` additionally requires the match to reach the end of the string.
-    if anchored_start {
-        run(&expanded, &t, anchored_end)
-    } else {
-        for start in 0..=t.len() {
-            if run(&expanded, &t[start..], anchored_end) {
-                return true;
-            }
-        }
-        false
-    }
 }
 
 #[cfg(test)]
@@ -608,11 +457,43 @@ mod tests {
     }
 
     #[test]
-    fn version_regex_helper() {
-        assert!(version_matches("10.0", "10.0.19045"));
-        assert!(version_matches("^10\\.", "10.0.19045"));
-        assert!(!version_matches("^11\\.", "10.0"));
-        assert!(version_matches("^\\d+\\.\\d+", "14.2.1"));
+    fn compiled_patterns_round_trip_and_match() {
+        for (pattern, input, expected) in [
+            (r"^(10|11)\.[0-9]{1,2}$", "10.12", true),
+            (r"^(10|11)\.[0-9]{1,2}$", "10.120", false),
+            (r"\bbuild\b\s+\S+$", "os build β", true),
+            (r"\bbuild\b\s+\S+$", "rebuild 2", false),
+            (r"^\w+\.\d+$", "系统.１２", true),
+            (r"^a\*b\+c\?\$$", "a*b+c?$", true),
+            (r"^a\*b\+c\?\$$", "aaaabcc", false),
+            (r"^10\.*$", "10..", true),
+            (r"^10\.*$", "10abc", false),
+        ] {
+            let raw = serde_json::json!({"action":"allow","os":{"version":pattern}});
+            let rule: Rule = serde_json::from_value(raw).unwrap();
+            let platform = Platform::new(OsName::Linux, Arch::Arm64, input);
+            assert_eq!(
+                rule.matches(&platform, &Features::default()),
+                expected,
+                "{pattern}"
+            );
+            assert_eq!(
+                serde_json::to_value(rule).unwrap()["os"]["version"],
+                pattern
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_patterns_fail_before_rule_evaluation() {
+        for metadata in [
+            br#"{"id":"x","libraries":[{"name":"g:a:1","rules":[{"action":"allow","os":{"version":"["}}]}]}"#.as_slice(),
+            br#"{"id":"x","arguments":{"jvm":[{"value":"-X","rules":[{"action":"allow","os":{"version":"("}}]}]}}"#,
+        ] {
+            let err = crate::version::parse_version(metadata).unwrap_err();
+            assert!(err.to_string().contains("os.version"), "{err}");
+        }
+        assert!(r"a{3,1}".parse::<VersionPattern>().is_err());
     }
 
     #[test]

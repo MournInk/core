@@ -161,7 +161,7 @@ pub struct Logging {
 }
 
 /// A single argument entry: either a plain string or a conditional list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Argument {
     /// Always included.
@@ -171,11 +171,48 @@ pub enum Argument {
         /// Rules deciding inclusion. Absent means "always included" (the
         /// official metadata uses `{"value": …}` entries in
         /// `arguments.default-user-jvm`).
-        #[serde(default)]
         rules: Vec<Rule>,
         /// One or more argument values.
         value: ArgumentValue,
     },
+}
+
+// Derived untagged decoding discards errors from nested rules. Dispatch on
+// the JSON shape first so a malformed expression retains its diagnostic.
+impl<'de> Deserialize<'de> for Argument {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ArgumentVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ArgumentVisitor {
+            type Value = Argument;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a string or a conditional argument")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Argument, E> {
+                Ok(Argument::Plain(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Argument, E> {
+                Ok(Argument::Plain(value))
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Argument, M::Error> {
+                #[derive(Deserialize)]
+                struct Conditional {
+                    #[serde(default)]
+                    rules: Vec<Rule>,
+                    value: ArgumentValue,
+                }
+
+                let Conditional { rules, value } =
+                    Conditional::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Argument::Conditional { rules, value })
+            }
+        }
+        deserializer.deserialize_any(ArgumentVisitor)
+    }
 }
 
 /// The value of a conditional argument.
