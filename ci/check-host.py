@@ -23,6 +23,7 @@ mcl-core = { path = "../../../crates/mcl-core", default-features = false }
 [features]
 launch = ["mcl-core/launch"]
 launcher = ["launch", "mcl-core/launcher"]
+verify = ["mcl-core/verify"]
 """
 
 HOST = r'''
@@ -54,6 +55,21 @@ fn main() -> mcl_core::Result<()> {
         assert_eq!(options.version_id, "example");
         assert!(launcher.paths().root.ends_with("instance"));
     }
+    #[cfg(feature = "verify")]
+    {
+        use mcl_core::integrity::{FileDescriptor, verify_file};
+        let path = std::path::Path::new("integrity-fixture.bin");
+        std::fs::write(path, b"abc").map_err(|error| mcl_core::Error::io(path, error))?;
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| mcl_core::Error::io(path, error))?;
+        let descriptor = FileDescriptor {
+            size: Some(3),
+            sha1: Some("a9993e364706816aba3e25717850c26c9cd0d89d".into()),
+        };
+        assert!(verify_file(&mut file, &descriptor)
+            .map_err(|error| mcl_core::Error::io(path, error))?);
+        std::fs::remove_file(path).map_err(|error| mcl_core::Error::io(path, error))?;
+    }
     Ok(())
 }
 '''
@@ -70,7 +86,12 @@ def check():
         # The temporary host has its own root package. Resolve that single change offline.
         subprocess.run(["cargo", "metadata", "--format-version=1", "--offline"],
                        cwd=project, check=True, stdout=subprocess.DEVNULL)
-        for features in [[], ["--features", "launch"], ["--features", "launcher"]]:
+        for features in [
+            [],
+            ["--features", "launch"],
+            ["--features", "launcher"],
+            ["--features", "verify"],
+        ]:
             subprocess.run(["cargo", "run", "--frozen", *features], cwd=project, check=True)
 
 

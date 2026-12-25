@@ -14,6 +14,8 @@ pub mod domain;
 pub mod error;
 #[cfg(feature = "install")]
 pub mod install;
+#[cfg(feature = "verify")]
+pub mod integrity;
 #[cfg(feature = "java")]
 pub mod java;
 #[cfg(feature = "launch")]
