@@ -29,10 +29,20 @@ HOST = r'''
 use mcl_core::{GameSession, version};
 
 fn main() -> mcl_core::Result<()> {
-    let raw = br#"{"id":"example","mainClass":"game.Main"}"#;
+    let raw = br#"{"id":"example","mainClass":"game.Main","libraries":[
+        {"name":"test:api:1","rules":[{"action":"allow","os":{"name":"linux","version":"^6[.]"}}]},
+        {"name":"test:other:1","rules":[{"action":"allow","os":{"name":"windows"}}]}
+    ]}"#;
     let parsed = version::parse_version(raw)?;
     let resolved = version::merge_chain(&[("example".into(), parsed)])?;
     assert_eq!(resolved.main_class, "game.Main");
+    let platform = version::Platform::new(version::OsName::Linux, version::Arch::Arm64, "6.8");
+    let paths = mcl_core::paths::GamePaths::new("uncreated");
+    let cp = resolved.classpath(&paths, &platform, &version::Features::default())?;
+    assert_eq!(cp.len(), 2);
+    assert!(cp[0].ends_with("test/api/1/api-1.jar"));
+    assert_eq!(cp[1], paths.version_jar("example"));
+    assert!(!paths.root.exists());
     let session = GameSession::offline("Steve");
     assert_eq!(session.username, "Steve");
     #[cfg(feature = "launch")]

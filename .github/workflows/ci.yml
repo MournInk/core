@@ -62,6 +62,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Guard pure resolution and minimal dependencies
+        if: matrix.group == 'core'
+        run: python3 ci/check-resolution.py
       - name: Check independent configurations
         env:
           COMBINATIONS: ${{ matrix.combinations }}
