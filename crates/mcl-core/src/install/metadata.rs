@@ -10,8 +10,8 @@
 //! * **Disk mirroring** — the version JSON is persisted next to the version jar
 //!   (`versions/<id>/<id>.json`), exactly where the vanilla launcher keeps it, so
 //!   the file is reusable by other launchers.
-//! * **Parallel fetch of the chain** — mod-loader chains are fetched level by level
-//!   concurrently when multiple parents exist (rare, but cheap to support).
+//! * **Inheritance** — parent references are followed in order with a depth bound
+//!   and cycle detection before fetching the same document twice.
 
 use crate::error::{Error, Result};
 use crate::net::http::HttpClient;
@@ -82,7 +82,11 @@ impl MetadataService {
         crate::util::fs::validate_path_component(id, "version id")?;
         let path = self.paths.version_json(id);
         match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(version::parse_version(&bytes)?)),
+            Ok(bytes) => {
+                let json = version::parse_version(&bytes)?;
+                json.validate_identity(id)?;
+                Ok(Some(json))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(crate::Error::io(&path, e)),
         }
@@ -90,6 +94,7 @@ impl MetadataService {
 
     /// Fetch a version JSON by id, from cache/disk when possible.
     pub async fn version_json(&self, manifest: &VersionManifest, id: &str) -> Result<VersionJson> {
+        let id = manifest.canonical_id(id);
         crate::util::fs::validate_path_component(id, "version id")?;
         let path = self.paths.version_json(id);
         if let Some(local) = self.read_local_json(id)? {
@@ -111,7 +116,8 @@ impl MetadataService {
             }
         }
         let json = version::parse_version(&bytes)?;
-        crate::util::fs::atomic_write(self.paths.version_json(id), &bytes)?;
+        json.validate_identity(id)?;
+        crate::util::fs::atomic_write(&path, &bytes)?;
         Ok(json)
     }
 
@@ -131,11 +137,9 @@ impl MetadataService {
         // Walk up the chain first (JSONs are tiny; sequential fetch is fine and
         // keeps the code simple — the OS cache makes repeats free).
         let mut chain_rev: Vec<(String, VersionJson)> = Vec::new();
-        let mut current = id.to_string();
-        let mut guard = 0;
+        let mut current = manifest.canonical_id(id).to_owned();
         loop {
-            guard += 1;
-            if guard > 16 {
+            if chain_rev.len() >= version::merge::MAX_CHAIN_LENGTH {
                 return Err(Error::InvalidVersion(format!(
                     "inheritance chain for '{id}' is too deep (possible cycle)"
                 )));
@@ -145,9 +149,12 @@ impl MetadataService {
                     "inheritance cycle detected at '{current}'"
                 )));
             }
-            let json = self.version_json(manifest, &current).await?;
+            let mut json = self.version_json(manifest, &current).await?;
+            if let Some(parent) = &mut json.inherits_from {
+                *parent = manifest.canonical_id(parent).to_owned();
+            }
             let parent = json.inherits_from.clone();
-            chain_rev.push((current.clone(), json));
+            chain_rev.push((current, json));
             match parent {
                 Some(p) if !p.is_empty() => current = p,
                 _ => break,
@@ -155,8 +162,7 @@ impl MetadataService {
         }
         chain_rev.reverse();
         let resolved = version::merge_chain(&chain_rev)?;
-        crate::util::fs::validate_path_component(resolved.jar_id(), "version jar id")?;
-        let json_path = self.paths.version_json(id);
+        let json_path = self.paths.version_json(&resolved.id);
         self.progress.emit(
             crate::progress::Stage::Metadata,
             "version metadata resolved",

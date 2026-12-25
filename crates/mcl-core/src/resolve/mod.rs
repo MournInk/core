@@ -470,7 +470,7 @@ mod tests {
         match parent {
             None => {
                 let v: crate::version::model::VersionJson = serde_json::from_str(json).unwrap();
-                merge_chain(&[("test".to_string(), v)]).unwrap()
+                merge_chain(&[(v.id.clone(), v)]).unwrap()
             }
             Some(pj) => {
                 let p: crate::version::model::VersionJson = serde_json::from_str(pj).unwrap();

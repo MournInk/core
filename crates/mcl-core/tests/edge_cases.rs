@@ -309,6 +309,10 @@ fn merge_child_downloads_preserve_parent_counterpart() {
     )
     .unwrap();
     let rv = merge_chain(&[("p".to_string(), parent), ("c".to_string(), child)]).unwrap();
+    let paths = GamePaths::new("game");
+    let plan = InstallPlan::build(&rv, &paths, &linux(), &Features::default()).unwrap();
+    assert_eq!(plan.items[0].task.dest, paths.version_jar("c"));
+    assert_eq!(plan.items[0].task.sha1.as_deref(), Some("cc"));
     let dl = rv.downloads.unwrap();
     assert_eq!(dl.client.unwrap().size, Some(3));
     assert_eq!(dl.server.unwrap().size, Some(2));

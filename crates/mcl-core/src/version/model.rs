@@ -62,10 +62,15 @@ impl VersionManifest {
     /// Find a version by id, or resolve the aliases `latest-release`,
     /// `latest-snapshot` / `latest`.
     pub fn resolve(&self, id: &str) -> Option<&VersionSummary> {
+        self.find(self.canonical_id(id))
+    }
+
+    /// Expand manifest aliases while allowing local loader profile IDs.
+    pub fn canonical_id<'a>(&'a self, id: &'a str) -> &'a str {
         match id {
-            "latest" | "latest-release" | "release" => self.find(&self.latest.release),
-            "latest-snapshot" | "snapshot" => self.find(&self.latest.snapshot),
-            other => self.find(other),
+            "latest" | "latest-release" | "release" => &self.latest.release,
+            "latest-snapshot" | "snapshot" => &self.latest.snapshot,
+            other => other,
         }
     }
 }

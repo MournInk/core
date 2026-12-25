@@ -30,7 +30,7 @@ The original blocking and high-priority identifiers are preserved. M01–M18 sep
 | M13 | P2 | Log backpressure, exit supervision and log paths work | R10.03, R10.04 | Open |
 | M14 | P2 | Refresh persists, XUID reaches the session | R08.04, R08.05 | Open |
 | M15 | P2 | Patterns support expressions and escaped quantifiers | R03.01 | bede009, compiled_patterns_round_trip_and_match and invalid_patterns_fail_before_rule_evaluation |
-| M16 | P2 | Real Windows builds select matching JVM rules | R03.02 | Open |
+| M16 | P2 | Real Windows builds select matching JVM rules | R03.02 | 418d1c6, Windows host build and 26.3 JVM range tests passed on Actions 51697317833 |
 | M17 | P2 | CI honors the lockfile, Rust minimum and licensing | R02.05 | f68d2b8, Actions 51651160218 passed all eight jobs, both license texts present |
 | M18 | P2 | CLI install supports explicit JSON and tested output modes | R10.06 | Open |
 | L01 | P3 | Traversal regression exercises extraction and checks the filesystem | R04.06 | Open |

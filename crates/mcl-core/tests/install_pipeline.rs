@@ -515,6 +515,13 @@ async fn test_install_and_launch_plan() {
     assert!(cp.contains("lib-1.0.jar"));
     assert!(cp.ends_with(paths.version_jar("test-1.0").to_str().unwrap()));
 
+    for alias in ["latest", "latest-release", "latest-snapshot"] {
+        let details = launcher.resolve(alias).await.unwrap();
+        assert_eq!(details.resolved.jar_id, "test-1.0");
+        assert_eq!(details.json_path, paths.version_json("test-1.0"));
+        assert!(!paths.version_json(alias).exists());
+    }
+
     // ---- Inherited loader version ---------------------------------------
     let child_details = launcher
         .resolve("test-1.0-loader")
