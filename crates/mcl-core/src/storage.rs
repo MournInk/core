@@ -44,9 +44,49 @@ pub(crate) fn stage_private(destination: &Path) -> Result<NamedTempFile> {
 }
 
 pub(crate) fn publish(staged: TempPath, destination: &Path) -> Result<()> {
-    staged
-        .persist(destination)
-        .map_err(|err| Error::io(destination, err.error))
+    persist(staged, destination).map_err(|error| Error::io(destination, error))
+}
+
+fn persist(staged: TempPath, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // MoveFileEx can reject replacement while a reader holds the target open.
+        const REPLACE_ATTEMPTS: usize = 20;
+        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const TRANSIENT_REPLACE_ERRORS: [i32; 3] = [
+            ERROR_ACCESS_DENIED,
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+        ];
+
+        let mut staged = staged;
+        for attempt in 0..REPLACE_ATTEMPTS {
+            match staged.persist(destination) {
+                Ok(()) => return Ok(()),
+                Err(failure) => {
+                    let retry = failure
+                        .error
+                        .raw_os_error()
+                        .is_some_and(|code| TRANSIENT_REPLACE_ERRORS.contains(&code))
+                        && attempt + 1 < REPLACE_ATTEMPTS;
+                    let error = failure.error;
+                    staged = failure.path;
+                    if !retry {
+                        return Err(error);
+                    }
+                    std::thread::sleep(RETRY_DELAY);
+                }
+            }
+        }
+        unreachable!("the final persist attempt returns before the loop ends");
+    }
+    #[cfg(not(windows))]
+    {
+        staged.persist(destination).map_err(|failure| failure.error)
+    }
 }
 
 fn set_published_mode(path: &Path, executable: bool) -> Result<()> {
@@ -150,6 +190,31 @@ mod tests {
             }
         });
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacement_retries_while_a_reader_holds_the_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file");
+        fs::write(&dest, b"before").unwrap();
+        let held_reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&dest)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held_reader);
+        });
+
+        atomic_write(&dest, b"after").unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"after");
     }
 
     #[cfg(unix)]
