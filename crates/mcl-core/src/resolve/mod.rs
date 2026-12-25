@@ -10,6 +10,11 @@ use crate::version::model::{DownloadArtifact, Library};
 use crate::version::rules::{Features, OsName, Platform, rules_allow};
 use std::path::{Path, PathBuf};
 
+#[cfg(all(test, feature = "launcher"))]
+std::thread_local! {
+    pub(crate) static LIBRARY_SELECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Default Maven base URL for libraries without explicit URLs.
 pub const DEFAULT_LIBRARY_BASE: &str = "https://libraries.minecraft.net";
 
@@ -121,6 +126,8 @@ impl ResolvedVersion {
         platform: &Platform,
         features: &Features,
     ) -> Result<Vec<ResolvedLibrary>> {
+        #[cfg(all(test, feature = "launcher"))]
+        LIBRARY_SELECTIONS.set(LIBRARY_SELECTIONS.get() + 1);
         let mut out = Vec::with_capacity(self.libraries.len());
         let mut slots = std::collections::HashMap::with_capacity(self.libraries.len());
         let mut insert = |item: ResolvedLibrary| {
@@ -194,8 +201,16 @@ impl ResolvedVersion {
         platform: &Platform,
         features: &Features,
     ) -> Result<Vec<PathBuf>> {
-        crate::domain::validate_path_component(self.jar_id(), "version jar id")?;
         let resolved = self.resolve_libraries(platform, features)?;
+        self.classpath_from(paths, &resolved)
+    }
+
+    pub(crate) fn classpath_from(
+        &self,
+        paths: &GamePaths,
+        resolved: &[ResolvedLibrary],
+    ) -> Result<Vec<PathBuf>> {
+        crate::domain::validate_path_component(self.jar_id(), "version jar id")?;
         let root = paths.libraries_dir();
         let mut entries = Vec::with_capacity(resolved.len() + 1);
         entries.extend(
@@ -215,13 +230,22 @@ impl ResolvedVersion {
         platform: &Platform,
         features: &Features,
     ) -> Result<Vec<(PathBuf, Vec<String>)>> {
-        let mut out = Vec::new();
-        for lib in self.resolve_libraries(platform, features)? {
-            if let Some(native) = lib.native {
-                out.push((paths.libraries_dir().join(&lib.rel_path), native.exclude));
-            }
-        }
-        Ok(out)
+        let resolved = self.resolve_libraries(platform, features)?;
+        Ok(Self::natives_from(paths, &resolved))
+    }
+
+    pub(crate) fn natives_from(
+        paths: &GamePaths,
+        resolved: &[ResolvedLibrary],
+    ) -> Vec<(PathBuf, Vec<String>)> {
+        let root = paths.libraries_dir();
+        resolved
+            .iter()
+            .filter_map(|lib| {
+                let native = lib.native.as_ref()?;
+                Some((root.join(&lib.rel_path), native.exclude.clone()))
+            })
+            .collect()
     }
 
     /// The client jar download descriptor, if the version declares one.

@@ -20,6 +20,11 @@ use crate::util::fs::{ensure_dir, ensure_parent, link_or_copy};
 use crate::version::AssetIndex;
 use std::path::Path;
 
+#[cfg(all(test, feature = "launcher"))]
+std::thread_local! {
+    pub(crate) static ASSET_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The asset installation plan derived from an index.
 #[derive(Debug, Clone)]
 pub struct AssetPlan {
@@ -80,6 +85,8 @@ impl AssetPlan {
         index_id: &str,
         objects_base: &str,
     ) -> Result<Self> {
+        #[cfg(all(test, feature = "launcher"))]
+        ASSET_PLANS.set(ASSET_PLANS.get() + 1);
         crate::util::fs::validate_path_component(index_id, "asset index id")?;
         // Deduplicate by hash: several logical names can point at one object.
         let mut seen = std::collections::HashSet::new();

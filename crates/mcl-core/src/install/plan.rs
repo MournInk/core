@@ -7,6 +7,7 @@
 
 use crate::net::download::DownloadTask;
 use crate::paths::GamePaths;
+use crate::resolve::ResolvedLibrary;
 use crate::version::ResolvedVersion;
 use crate::version::rules::{Features, Platform};
 
@@ -66,9 +67,18 @@ impl InstallPlan {
         platform: &Platform,
         features: &Features,
     ) -> crate::error::Result<Self> {
-        crate::util::fs::validate_path_component(&version.id, "version id")?;
+        let libraries = version.resolve_libraries(platform, features)?;
+        Self::from_libraries(version, paths, libraries)
+    }
+
+    pub(crate) fn from_libraries(
+        version: &ResolvedVersion,
+        paths: &GamePaths,
+        libraries: Vec<ResolvedLibrary>,
+    ) -> crate::error::Result<Self> {
+        crate::domain::validate_path_component(&version.id, "version id")?;
         crate::util::fs::validate_path_component(version.jar_id(), "version jar id")?;
-        let mut items = Vec::new();
+        let mut items = Vec::with_capacity(libraries.len() + 1);
 
         // 1. Client jar.
         if let Some(client) = version.client_download() {
@@ -85,8 +95,9 @@ impl InstallPlan {
         }
 
         // 2. Libraries and natives.
-        for lib in version.resolve_libraries(platform, features)? {
-            let dest = paths.libraries_dir().join(&lib.rel_path);
+        let root = paths.libraries_dir();
+        for lib in libraries {
+            let dest = root.join(&lib.rel_path);
             let kind = if lib.native.is_some() {
                 ItemKind::Native
             } else {

@@ -21,9 +21,10 @@ pub use plan::{InstallPlan, PlanItem};
 pub use validate::{ValidationCache, Validator};
 
 use crate::error::Result;
-use crate::net::download::{DownloadReport, DownloadTask, Downloader};
+use crate::net::download::{DownloadReport, Downloader};
 use crate::paths::GamePaths;
 use crate::progress::{Progress, Stage};
+use crate::resolve::ResolvedLibrary;
 use crate::version::AssetIndex;
 use crate::version::ResolvedVersion;
 use crate::version::rules::{Features, Platform};
@@ -142,65 +143,38 @@ impl Installer {
         asset_index: Option<&AssetIndex>,
         options: &InstallOptions,
     ) -> Result<InstallReport> {
-        crate::util::fs::validate_path_component(&version.id, "version id")?;
-        crate::util::fs::validate_path_component(version.jar_id(), "version jar id")?;
+        let libraries = version.resolve_libraries(&self.platform, &self.features)?;
+        self.install_resolved(version, libraries, asset_index, options)
+            .await
+    }
+
+    pub(crate) async fn install_resolved(
+        &self,
+        version: &ResolvedVersion,
+        libraries: Vec<ResolvedLibrary>,
+        asset_index: Option<&AssetIndex>,
+        options: &InstallOptions,
+    ) -> Result<InstallReport> {
         let started = std::time::Instant::now();
+        let natives = ResolvedVersion::natives_from(&self.paths, &libraries);
+        let plan = InstallPlan::from_libraries(version, &self.paths, libraries)?;
         self.paths.ensure_skeleton()?;
         let mut report = InstallReport::default();
+        let tasks = plan
+            .items
+            .into_iter()
+            .filter(|item| match item.kind {
+                plan::ItemKind::Client => options.client,
+                plan::ItemKind::Native => options.natives,
+                _ => true,
+            })
+            .map(|item| item.task);
 
-        // 1. Client jar.
-        let mut tasks: Vec<DownloadTask> = Vec::new();
-        if options.client {
-            if let Some(client) = version.client_download() {
-                let dest = self.paths.version_jar(version.jar_id());
-                tasks.push(DownloadTask {
-                    url: client.url.clone(),
-                    dest,
-                    size: client.size,
-                    sha1: client.sha1.clone(),
-                    executable: false,
-                });
-            }
-        }
-
-        // 2. Libraries (classpath jars).
-        for lib in version.resolve_libraries(&self.platform, &self.features)? {
-            if lib.native.is_some() {
-                continue;
-            }
-            let dest = self.paths.libraries_dir().join(&lib.rel_path);
-            tasks.push(DownloadTask {
-                url: lib.url,
-                dest,
-                size: lib.size,
-                sha1: lib.sha1,
-                executable: false,
-            });
-        }
-
-        // 3. Native jars (downloaded now, extracted in step 5).
-        let natives = version.natives(&self.paths, &self.platform, &self.features)?;
-        if options.natives {
-            for lib in version.resolve_libraries(&self.platform, &self.features)? {
-                if lib.native.is_none() {
-                    continue;
-                }
-                let dest = self.paths.libraries_dir().join(&lib.rel_path);
-                tasks.push(DownloadTask {
-                    url: lib.url,
-                    dest,
-                    size: lib.size,
-                    sha1: lib.sha1,
-                    executable: false,
-                });
-            }
-        }
-
-        // 4. Filter existing files with the validation cache (no I/O per file
+        // Filter existing files with the validation cache (no I/O per file
         //    beyond a single stat), then download the rest concurrently.
         self.progress
             .emit_forced(Stage::Verify, "checking existing files");
-        let mut needed = Vec::with_capacity(tasks.len());
+        let mut needed = Vec::with_capacity(tasks.size_hint().1.unwrap_or(0));
         for task in tasks {
             let valid = if options.force_verify {
                 self.validator.force_check(&task)?
@@ -235,7 +209,7 @@ impl Installer {
             report.merge_download(dl);
         }
 
-        // 5. Extract natives.
+        // Extract natives.
         if options.natives && !natives.is_empty() {
             self.progress
                 .emit_forced(Stage::Natives, "extracting natives");
@@ -244,7 +218,7 @@ impl Installer {
             self.progress.finish(Stage::Natives, "natives extracted");
         }
 
-        // 6. Assets.
+        // Assets.
         if options.assets {
             if let Some(index) = asset_index {
                 let index_id = version.asset_index_id();
@@ -263,7 +237,10 @@ impl Installer {
                     options.force_verify,
                 )
                 .await?;
-                report.assets_checked = report_assets.checked;
+                let virtual_count = assets::materialize_virtual(&plan, &self.paths)?;
+                let resource_count = assets::materialize_resources(&plan, &self.paths)?;
+                report.assets_checked =
+                    report_assets.checked + (virtual_count + resource_count) as u64;
                 report.bytes += report_assets.bytes;
                 report.downloaded += report_assets.downloaded;
                 report.already_valid += report_assets.skipped;

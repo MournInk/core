@@ -21,6 +21,11 @@ pub use rules::{Arch, Features, OsName, Platform, rules_allow};
 use crate::error::{Error, Result};
 use serde::Deserialize;
 
+#[cfg(all(test, feature = "launcher"))]
+std::thread_local! {
+    pub(crate) static VERSION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// URL of the official version manifest (v2, includes SHA-1 for version JSONs).
 pub const VERSION_MANIFEST_URL: &str =
     "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
@@ -32,6 +37,8 @@ pub fn parse_manifest(data: &[u8]) -> Result<VersionManifest> {
 
 /// Parse a version JSON from bytes.
 pub fn parse_version(data: &[u8]) -> Result<VersionJson> {
+    #[cfg(all(test, feature = "launcher"))]
+    VERSION_PARSES.set(VERSION_PARSES.get() + 1);
     serde_json::from_slice(data).map_err(Error::from)
 }
 

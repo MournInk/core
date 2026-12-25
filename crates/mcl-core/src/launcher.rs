@@ -25,8 +25,9 @@ use crate::net::http::{HttpClient, HttpConfig};
 use crate::net::mirror::Mirrors;
 use crate::paths::GamePaths;
 use crate::progress::{Progress, ProgressSink};
-use crate::version::VersionManifest;
+use crate::resolve::ResolvedLibrary;
 use crate::version::rules::{Features, Platform};
+use crate::version::{ResolvedVersion, VersionManifest};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -254,7 +255,19 @@ impl Launcher {
         options: &InstallOptions,
     ) -> Result<InstallReport> {
         let details = self.metadata.resolve(version_id).await?;
-        let resolved = &details.resolved;
+        let libraries = details
+            .resolved
+            .resolve_libraries(&self.platform, &Features::default())?;
+        self.install_resolved(&details.resolved, libraries, options)
+            .await
+    }
+
+    async fn install_resolved(
+        &self,
+        resolved: &ResolvedVersion,
+        libraries: Vec<ResolvedLibrary>,
+        options: &InstallOptions,
+    ) -> Result<InstallReport> {
         let installer = Installer::new(
             self.paths.clone(),
             self.downloader.clone(),
@@ -276,24 +289,9 @@ impl Launcher {
             None
         };
         let installer = installer.with_asset_base_url(self.asset_base_url.clone());
-        let mut report = installer
-            .install(resolved, asset_index.as_ref(), options)
-            .await?;
-        // Legacy asset trees need an extra materialisation pass.
-        if options.assets {
-            if let Some(index) = &asset_index {
-                let plan = crate::install::assets::AssetPlan::from_index_with_base(
-                    index,
-                    &self.paths,
-                    &resolved.asset_index_id(),
-                    &self.asset_base_url,
-                )?;
-                let n = crate::install::assets::materialize_virtual(&plan, &self.paths)?;
-                let m = crate::install::assets::materialize_resources(&plan, &self.paths)?;
-                report.assets_checked += (n + m) as u64;
-            }
-        }
-        Ok(report)
+        installer
+            .install_resolved(resolved, libraries, asset_index.as_ref(), options)
+            .await
     }
 
     /// Pick a Java runtime for `details`.
@@ -307,12 +305,18 @@ impl Launcher {
         options: &LaunchOptions,
     ) -> Result<(CommandSpec, VersionDetails, JavaInstall)> {
         let details = self.metadata.resolve(&options.version_id).await?;
+        let features = options.features();
+        let libraries = details
+            .resolved
+            .resolve_libraries(&self.platform, &features)?;
+        let classpath = details.resolved.classpath_from(&self.paths, &libraries)?;
         if options.auto_install {
             let install_opts = InstallOptions {
                 force_verify: options.force_verify,
                 ..InstallOptions::default()
             };
-            self.install(&options.version_id, &install_opts).await?;
+            self.install_resolved(&details.resolved, libraries, &install_opts)
+                .await?;
         }
         let java = match &options.java {
             Some(path) => {
@@ -362,8 +366,6 @@ impl Launcher {
             None => None,
         };
 
-        let features = options.features();
-
         // Optional placeholders referenced by feature-gated game arguments in
         // the version JSON. Supplying them here lets the metadata's own
         // `--width ${resolution_width}` / `--quickPlay*` entries expand instead
@@ -391,7 +393,7 @@ impl Launcher {
             ));
         }
 
-        let mut plan = command::build_plan_with_placeholders(
+        let mut plan = command::build_plan_with_classpath(
             &details.resolved,
             &self.paths,
             &self.platform,
@@ -405,6 +407,7 @@ impl Launcher {
                 _ => None,
             },
             &extra_placeholders,
+            classpath,
         )?;
 
         plan.game_args
@@ -566,6 +569,85 @@ fn tracing_warn_command_length(spec: &CommandSpec) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn auto_install_shares_the_parsed_chain_and_conditional_libraries() {
+        use crate::install::assets::ASSET_PLANS;
+        use crate::resolve::LIBRARY_SELECTIONS;
+        use crate::util::fs::atomic_write;
+        use crate::util::hash::sha1_hex;
+        use crate::version::VERSION_PARSES;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let body = if request.starts_with(b"GET /manifest ") {
+                    r#"{"latest":{"release":"base","snapshot":"base"},"versions":[]}"#
+                } else {
+                    assert!(request.starts_with(b"GET /demo.jar "));
+                    "demo"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = LauncherConfig::new(dir.path());
+        config.manifest_url = Some(format!("{base}/manifest"));
+        config.http.mirrors = Mirrors::official();
+        let launcher = Launcher::new(config).unwrap();
+        let paths = launcher.paths();
+        let assets = br#"{"objects":{}}"#;
+        atomic_write(paths.asset_indexes_dir().join("test.json"), assets).unwrap();
+        let parent = serde_json::json!({
+            "id":"base", "mainClass":"Main",
+            "assetIndex":{"id":"test","size":assets.len(),"sha1":sha1_hex(assets),"url":format!("{base}/assets")}
+        });
+        let child = serde_json::json!({
+            "id":"demo", "inheritsFrom":"base", "libraries":[{
+                "name":"test:demo:1", "rules":[{"action":"allow","features":{"is_demo_user":true}}],
+                "downloads":{"artifact":{"url":format!("{base}/demo.jar"), "sha1":sha1_hex(b"demo"),"size":4}}
+            }]
+        });
+        atomic_write(paths.version_json("base"), parent.to_string().as_bytes()).unwrap();
+        atomic_write(paths.version_json("demo"), child.to_string().as_bytes()).unwrap();
+        *launcher.java_cache.lock().unwrap() = Some(vec![JavaInstall {
+            path: dir.path().join("bin/java"),
+            home: dir.path().into(),
+            major: 8,
+            version: "1.8.0".into(),
+            vendor: None,
+            arch: None,
+            is_jre: false,
+        }]);
+        let mut options = LaunchOptions::new("demo", GameSession::offline("Alex"));
+        options.demo = true;
+        for run in 1..=2 {
+            let (command, details, _) = launcher.build_command(&options).await.unwrap();
+            assert_eq!(details.resolved.chain, ["base", "demo"]);
+            assert_eq!(VERSION_PARSES.get(), 2 * run);
+            assert_eq!(LIBRARY_SELECTIONS.get(), run);
+            assert_eq!(ASSET_PLANS.get(), run);
+            let jar = paths.libraries_dir().join("test/demo/1/demo-1.jar");
+            assert_eq!(std::fs::read(&jar).unwrap(), b"demo");
+            assert!(
+                command
+                    .args
+                    .iter()
+                    .any(|arg| arg.contains(jar.to_str().unwrap()))
+            );
+        }
+        server.abort();
+    }
 
     #[test]
     fn config_defaults() {

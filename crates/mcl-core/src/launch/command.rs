@@ -243,12 +243,41 @@ pub fn build_plan_with_placeholders(
     log_config: Option<(&LoggingClient, &Path)>,
     extra_placeholders: &[(String, String)],
 ) -> Result<LaunchPlan> {
+    let classpath = version.classpath(paths, platform, features)?;
+    build_plan_with_classpath(
+        version,
+        paths,
+        platform,
+        features,
+        session,
+        java,
+        java_major,
+        options,
+        log_config,
+        extra_placeholders,
+        classpath,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_plan_with_classpath(
+    version: &ResolvedVersion,
+    paths: &GamePaths,
+    platform: &Platform,
+    features: &Features,
+    session: &GameSession,
+    java: &Path,
+    java_major: u32,
+    options: &JavaOptions,
+    log_config: Option<(&LoggingClient, &Path)>,
+    extra_placeholders: &[(String, String)],
+    classpath: Vec<PathBuf>,
+) -> Result<LaunchPlan> {
     let game_dir = options
         .working_dir
         .clone()
         .unwrap_or_else(|| paths.root.clone());
     let natives_dir = paths.version_natives_dir(&version.id);
-    let classpath = version.classpath(paths, platform, features)?;
     let assets_index = version.asset_index_id();
 
     let classpath_string = join_classpath(&classpath, platform.os);
