@@ -12,7 +12,7 @@ repository.workspace = true
 default = ["full"]
 full = ["launcher", "auth", "fabric", "quilt", "forge", "neoforge"]
 verify = ["dep:sha1"]
-archive = ["dep:flate2"]
+archive = ["dep:zip"]
 storage = ["dep:tempfile"]
 http = ["dep:reqwest", "dep:tokio", "storage"]
 download = ["http", "verify", "dep:futures-util"]
@@ -38,7 +38,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 sha1 = { workspace = true, optional = true }
-flate2 = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-version = "0.101.0"

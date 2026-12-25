@@ -41,8 +41,8 @@ serde_json = "1"
 thiserror = "2"
 # Hashing (SHA-1 for Mojang/Forge checksums)
 sha1 = "0.10"
-# Streaming decompression for the built-in zip reader (natives, jars)
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# ZIP archives used by native and mod-loader installers
+zip = { version = "=6.0.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]
 opt-level = 3
