@@ -28,6 +28,7 @@ neoforge = ["download", "archive", "java"]
 
 [dependencies]
 regex.workspace = true
+url.workspace = true
 tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }

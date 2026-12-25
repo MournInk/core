@@ -25,38 +25,32 @@ pub struct Coordinate {
 impl Coordinate {
     /// Parse `group:artifact:version[:classifier][@ext]`.
     ///
-    /// Returns `None` for malformed input (fewer than three segments, empty
-    /// parts). Unknown trailing parts are tolerated by joining them into the
-    /// classifier, mirroring the official launcher's lenient behavior.
+    /// Reject ambiguous separators and unsafe path components.
     pub fn parse(name: &str) -> Option<Coordinate> {
-        let (coords, ext) = match name.split_once('@') {
-            Some((c, e)) if !e.is_empty() => (c, e.to_string()),
-            _ => (name, "jar".to_string()),
-        };
+        fn valid(value: &str) -> bool {
+            !value.contains(['@', '#', '%'])
+                && !value.contains(char::is_whitespace)
+                && crate::domain::validate_path_component(value, "coordinate").is_ok()
+        }
+        let (coords, extension) = name.split_once('@').unwrap_or((name, "jar"));
         let mut parts = coords.split(':');
         let group = parts.next()?;
         let artifact = parts.next()?;
         let version = parts.next()?;
-        if group.is_empty() || artifact.is_empty() || version.is_empty() {
+        let classifier = parts.next();
+        if parts.next().is_some()
+            || !group.split('.').all(valid)
+            || ![artifact, version, extension].into_iter().all(valid)
+            || classifier.is_some_and(|c| !valid(c))
+        {
             return None;
         }
-        let rest: Vec<&str> = parts.collect();
-        let classifier = if rest.is_empty() {
-            None
-        } else {
-            let joined = rest.join(":");
-            // `g:a:v:` and `g:a:v::x` are malformed Maven, not "no classifier".
-            if joined.is_empty() || joined.starts_with(':') {
-                return None;
-            }
-            Some(joined)
-        };
         Some(Coordinate {
-            group: group.to_string(),
-            artifact: artifact.to_string(),
-            version: version.to_string(),
-            classifier,
-            extension: ext,
+            group: group.to_owned(),
+            artifact: artifact.to_owned(),
+            version: version.to_owned(),
+            classifier: classifier.map(str::to_owned),
+            extension: extension.to_owned(),
         })
     }
 
@@ -106,6 +100,29 @@ impl Coordinate {
     }
 }
 
+/// Resolve an artifact reference relative to a repository directory.
+/// An explicit absolute URL takes precedence over any repository override.
+pub(crate) fn artifact_url(base: &str, reference: &str) -> crate::Result<String> {
+    use url::{ParseError, Url};
+    let invalid = || crate::Error::InvalidVersion("invalid Maven artifact URL".into());
+    if reference.starts_with("//") || reference.contains('\\') {
+        return Err(invalid());
+    }
+    let resolved = match Url::parse(reference) {
+        Ok(url) => url,
+        Err(ParseError::RelativeUrlWithoutBase) => {
+            let directory = join_maven_url(base, "");
+            let base = Url::parse(&directory).map_err(|_| invalid())?;
+            base.join(reference).map_err(|_| invalid())?
+        }
+        Err(_) => return Err(invalid()),
+    };
+    if !matches!(resolved.scheme(), "https" | "http") || resolved.host_str().is_none() {
+        return Err(invalid());
+    }
+    Ok(resolved.into())
+}
+
 /// Join a Maven base URL and an artifact path.
 pub fn join_maven_url(base: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
@@ -147,6 +164,49 @@ mod tests {
         assert!(Coordinate::parse("a::1").is_none());
         assert!(Coordinate::parse("g:a:1:").is_none());
         assert!(Coordinate::parse("g:a:1::x").is_none());
+    }
+
+    #[test]
+    fn reject_nonportable_or_ambiguous_coordinates() {
+        for coord in [
+            "a:b:1@",
+            "a:b:1@x@y",
+            "a:b:1:c:d",
+            "a:b:1:c:",
+            "a..b:c:1",
+            "a:b:..",
+            "a:b:1@../jar",
+            "a:b:1:a/b",
+            "a:b:1:a%2fb",
+            "a:b:1@x:y",
+        ] {
+            assert!(Coordinate::parse(coord).is_none(), "{coord}");
+        }
+        assert_eq!(
+            Coordinate::parse("a.b:c:1.2+build.4:universal@jar")
+                .unwrap()
+                .path(),
+            "a/b/c/1.2+build.4/c-1.2+build.4-universal.jar"
+        );
+    }
+
+    #[test]
+    fn repository_directory_resolves_relative_artifact_urls() {
+        for base in ["https://repo.invalid/maven/", "https://repo.invalid/maven"] {
+            for (reference, expected) in [
+                ("lib/a.jar", "https://repo.invalid/maven/lib/a.jar"),
+                ("/root/a.jar", "https://repo.invalid/root/a.jar"),
+                (
+                    "https://cdn.invalid/a.jar?rev=2",
+                    "https://cdn.invalid/a.jar?rev=2",
+                ),
+            ] {
+                assert_eq!(artifact_url(base, reference).unwrap(), expected);
+            }
+            for reference in ["file:///tmp/x", "//other.invalid/x", r"x\y"] {
+                assert!(artifact_url(base, reference).is_err());
+            }
+        }
     }
 
     #[test]

@@ -511,6 +511,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "url",
  "windows-version",
 ]
 

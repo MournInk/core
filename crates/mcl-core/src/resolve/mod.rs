@@ -4,7 +4,7 @@
 use crate::error::{Error, Result};
 use crate::paths::GamePaths;
 use crate::version::arguments::{Placeholders, evaluate_legacy};
-use crate::version::library::{Coordinate, join_maven_url};
+use crate::version::library::{Coordinate, artifact_url};
 use crate::version::merge::ResolvedVersion;
 use crate::version::model::{DownloadArtifact, Library};
 use crate::version::rules::{Features, OsName, Platform, rules_allow};
@@ -39,6 +39,42 @@ pub struct NativeLib {
     pub exclude: Vec<String>,
 }
 
+impl ResolvedLibrary {
+    fn from_artifact(
+        library: &Library,
+        coord: Coordinate,
+        artifact: Option<&DownloadArtifact>,
+        native: Option<NativeLib>,
+    ) -> Result<Self> {
+        let rel_path = artifact
+            .and_then(|a| a.path.clone())
+            .unwrap_or_else(|| coord.path());
+        crate::domain::validate_relative_path(&rel_path)?;
+        let base = library
+            .url
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_LIBRARY_BASE);
+        let reference = artifact
+            .map(|a| a.url.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&rel_path);
+        let url = artifact_url(base, reference)?;
+        let (sha1, size) = match artifact {
+            Some(a) => (a.sha1.clone(), a.size),
+            None => (library.sha1.clone(), library.size),
+        };
+        Ok(Self {
+            coord,
+            rel_path,
+            url,
+            sha1,
+            size,
+            native,
+        })
+    }
+}
+
 impl ResolvedVersion {
     /// Libraries that are applicable to `platform` and `features`.
     pub fn applicable_libraries(&self, platform: &Platform, features: &Features) -> Vec<&Library> {
@@ -59,80 +95,32 @@ impl ResolvedVersion {
         features: &Features,
     ) -> Result<Vec<ResolvedLibrary>> {
         let mut out = Vec::with_capacity(self.libraries.len());
-        for lib in self.applicable_libraries(platform, features) {
-            if let Some(native) = native_descriptor(lib, platform) {
-                // Prefer an explicit classifier artifact; fall back to the plain
-                // artifact (some pre-1.7 libraries ship natives in the main jar).
-                let downloads = lib.downloads.as_ref();
-                let artifact = downloads
-                    .and_then(|d| d.classifiers.get(&native.classifier))
-                    .or_else(|| downloads.and_then(|d| d.artifact.as_ref()));
-                let coord = Coordinate::parse(&lib.name).ok_or_else(|| {
-                    Error::InvalidVersion(format!("bad library name '{}'", lib.name))
-                })?;
-                if let Some(art) = artifact {
-                    let mut c = coord.clone();
-                    if downloads
-                        .map(|d| d.classifiers.contains_key(&native.classifier))
-                        .unwrap_or(false)
-                    {
-                        c.classifier = Some(native.classifier.clone());
-                    }
-                    let rel_path = art.path.clone().unwrap_or_else(|| c.path());
-                    crate::domain::validate_relative_path(&rel_path)?;
-                    out.push(ResolvedLibrary {
-                        coord: c,
-                        rel_path,
-                        url: art.url.clone(),
-                        sha1: art.sha1.clone(),
-                        size: art.size,
-                        native: Some(native),
-                    });
-                }
-                continue;
-            }
-
-            // Regular classpath library.
-            let downloads = lib.downloads.as_ref();
-            let coord = Coordinate::parse(&lib.name)
+        let mut slots = std::collections::HashMap::with_capacity(self.libraries.len());
+        for lib in self
+            .libraries
+            .iter()
+            .filter(|lib| lib.allowed(platform, features))
+        {
+            let mut coord = Coordinate::parse(&lib.name)
                 .ok_or_else(|| Error::InvalidVersion(format!("bad library name '{}'", lib.name)))?;
-            if let Some(art) = downloads.and_then(|d| d.artifact.as_ref()) {
-                let rel_path = art.path.clone().unwrap_or_else(|| coord.path());
-                crate::domain::validate_relative_path(&rel_path)?;
-                out.push(ResolvedLibrary {
-                    coord,
-                    rel_path,
-                    url: art.url.clone(),
-                    sha1: art.sha1.clone(),
-                    size: art.size,
-                    native: None,
-                });
-            } else if let Some(base) = lib.url.as_deref() {
-                // Fabric/Quilt style: `url` is a Maven base, no `downloads` object.
-                let rel_path = coord.path();
-                crate::domain::validate_relative_path(&rel_path)?;
-                let url = join_maven_url(base, &rel_path);
-                out.push(ResolvedLibrary {
-                    coord,
-                    rel_path,
-                    url,
-                    sha1: lib.sha1.clone(),
-                    size: lib.size,
-                    native: None,
-                });
+            let downloads = lib.downloads.as_ref();
+            let native = native_descriptor(lib, platform);
+            let artifact = if let Some(native) = &native {
+                let classifier = downloads.and_then(|d| d.classifiers.get(&native.classifier));
+                if classifier.is_some() {
+                    coord.classifier = Some(native.classifier.clone());
+                }
+                classifier.or_else(|| downloads.and_then(|d| d.artifact.as_ref()))
             } else {
-                // Coordinate-only library: point at the default Maven mirror.
-                let rel_path = coord.path();
-                crate::domain::validate_relative_path(&rel_path)?;
-                let url = join_maven_url(DEFAULT_LIBRARY_BASE, &rel_path);
-                out.push(ResolvedLibrary {
-                    coord,
-                    rel_path,
-                    url,
-                    sha1: lib.sha1.clone(),
-                    size: lib.size,
-                    native: None,
-                });
+                downloads.and_then(|d| d.artifact.as_ref())
+            };
+            let item = ResolvedLibrary::from_artifact(lib, coord, artifact, native)?;
+            let key = (item.coord.dedupe_key(), item.coord.extension.clone());
+            if let Some(&slot) = slots.get(&key) {
+                out[slot] = item;
+            } else {
+                slots.insert(key, out.len());
+                out.push(item);
             }
         }
         Ok(out)
@@ -148,28 +136,16 @@ impl ResolvedVersion {
     ) -> Result<Vec<PathBuf>> {
         crate::domain::validate_path_component(self.jar_id(), "version jar id")?;
         let resolved = self.resolve_libraries(platform, features)?;
-        // Deduplicate by `group:artifact[:classifier]`, keeping the LAST entry
-        // (child version overrides the inherited one).
-        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut entries: Vec<(String, PathBuf)> = Vec::with_capacity(resolved.len() + 1);
-        for lib in resolved {
-            if lib.native.is_some() {
-                continue;
-            }
-            let key = lib.coord.dedupe_key();
-            let path = paths.libraries_dir().join(&lib.rel_path);
-            if let Some(idx) = seen.get(&key) {
-                entries[*idx] = (key, path);
-            } else {
-                seen.insert(key.clone(), entries.len());
-                entries.push((key, path));
-            }
-        }
-        entries.push((
-            "net.minecraft:client".to_string(),
-            paths.version_jar(&self.jar_id),
-        ));
-        Ok(entries.into_iter().map(|(_, p)| p).collect())
+        let root = paths.libraries_dir();
+        let mut entries = Vec::with_capacity(resolved.len() + 1);
+        entries.extend(
+            resolved
+                .iter()
+                .filter(|lib| lib.native.is_none())
+                .map(|lib| root.join(&lib.rel_path)),
+        );
+        entries.push(paths.version_jar(&self.jar_id));
+        Ok(entries)
     }
 
     /// Natives to extract: (jar path, extraction exclusions).
@@ -507,6 +483,30 @@ mod tests {
         assert!(cp[0].ends_with("g/a/1/a-1.jar"));
         assert!(cp[1].ends_with("g/b/1/b-1.jar"));
         assert!(cp[2].ends_with("versions/base/base.jar"));
+    }
+
+    #[test]
+    fn overrides_respect_platform_classifier_and_extension() {
+        let rv = resolved(
+            r#"{"id":"child","inheritsFrom":"base","libraries":[
+            {"name":"g:a:2","url":"https://repo.invalid/maven","downloads":{"artifact":{"url":"remote/a.jar","path":"local/a.jar"}}},
+            {"name":"g:a:3","rules":[{"action":"allow","os":{"name":"windows"}}]},
+            {"name":"g:a:4:sources"},{"name":"g:a:5@zip"}
+        ]}"#,
+            Some(
+                r#"{"id":"base","mainClass":"M","libraries":[{"name":"g:a:1"},{"name":"g:b:1"}]}"#,
+            ),
+        );
+        let platform = Platform::new(OsName::Linux, crate::version::Arch::X86_64, "");
+        let libs = rv
+            .resolve_libraries(&platform, &Features::default())
+            .unwrap();
+        assert_eq!(libs.len(), 4);
+        assert_eq!(libs[0].url, "https://repo.invalid/maven/remote/a.jar");
+        assert_eq!(libs[0].rel_path, "local/a.jar");
+        assert_eq!(libs[1].coord.artifact, "b");
+        assert_eq!(libs[2].coord.classifier.as_deref(), Some("sources"));
+        assert_eq!(libs[3].coord.extension, "zip");
     }
 
     #[test]
