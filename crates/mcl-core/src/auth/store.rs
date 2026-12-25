@@ -7,7 +7,7 @@
 use crate::auth::Account;
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// On-disk account list.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -90,35 +90,7 @@ impl AccountStore {
     /// Persist the store.
     pub fn save(&self) -> Result<()> {
         let json = serde_json::to_vec_pretty(&self.data)?;
-        write_private(&self.path, &json)
-    }
-}
-
-/// Write a file with `0600` permissions.
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use crate::error::IoContext;
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        crate::util::fs::ensure_parent(path)?;
-        let tmp = crate::util::fs::temp_path_for(path);
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .with_path(&tmp)?;
-            f.write_all(data).with_path(&tmp)?;
-        }
-        std::fs::rename(&tmp, path).with_path(path)?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        crate::util::fs::atomic_write(path, data)
+        crate::storage::atomic_write_private(&self.path, &json)
     }
 }
 

@@ -99,7 +99,87 @@ async fn download(
         async move { downloader.download_one(&task).await }
     })
     .await;
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     (result, fs::read(dest).unwrap(), traffic)
+}
+
+#[tokio::test]
+async fn dropping_a_stalled_transfer_cleans_its_stage() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http = HttpClient::new(HttpConfig {
+        mirrors: Mirrors::official(),
+        ..Default::default()
+    })
+    .unwrap();
+    let downloader = Downloader::new(http, DownloadConfig::default(), Progress::silent());
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("file");
+    fs::write(&dest, PREVIOUS).unwrap();
+    let task = DownloadTask::new(format!("http://{addr}/file"), &dest).with_size(16);
+    let transfer = tokio::spawn(async move { downloader.download_one(&task).await });
+    let (_socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    transfer.abort();
+    assert!(transfer.await.unwrap_err().is_cancelled());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(&dest).unwrap(), PREVIOUS);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_download_publishes_with_readable_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("artifact");
+    let http = HttpClient::new(HttpConfig {
+        mirrors: Mirrors::official(),
+        ..Default::default()
+    })
+    .unwrap();
+    let downloader = Downloader::new(http, DownloadConfig::default(), Progress::silent());
+    let (result, _) = observe(Fault::None, |addr| {
+        let task =
+            DownloadTask::new(format!("http://{addr}/file"), &dest).with_size(DATA.len() as u64);
+        async move { downloader.download_one(&task).await }
+    })
+    .await;
+
+    assert_eq!(result.unwrap(), DATA.len() as u64);
+    let mode = fs::metadata(&dest).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+    assert_eq!(fs::read(&dest).unwrap(), DATA);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn executable_download_publishes_with_execute_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("runtime");
+    let http = HttpClient::new(HttpConfig {
+        mirrors: Mirrors::official(),
+        ..Default::default()
+    })
+    .unwrap();
+    let downloader = Downloader::new(http, DownloadConfig::default(), Progress::silent());
+    let (result, _) = observe(Fault::None, |addr| {
+        let task = DownloadTask::new(format!("http://{addr}/file"), &dest)
+            .with_size(DATA.len() as u64)
+            .executable(true);
+        async move { downloader.download_one(&task).await }
+    })
+    .await;
+
+    assert_eq!(result.unwrap(), DATA.len() as u64);
+    let mode = fs::metadata(&dest).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(fs::read(&dest).unwrap(), DATA);
 }
 
 #[tokio::test]

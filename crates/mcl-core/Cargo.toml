@@ -13,10 +13,11 @@ default = ["full"]
 full = ["launcher", "auth", "fabric", "quilt", "forge", "neoforge"]
 verify = ["dep:sha1"]
 archive = ["dep:flate2"]
-http = ["dep:reqwest", "dep:tokio"]
+storage = ["dep:tempfile"]
+http = ["dep:reqwest", "dep:tokio", "storage"]
 download = ["http", "verify", "dep:futures-util"]
 install = ["download", "archive"]
-java = []
+java = ["storage"]
 java-runtime = ["java", "download"]
 auth = ["http"]
 launch = ["dep:tokio"]
@@ -28,6 +29,7 @@ neoforge = ["download", "archive", "java"]
 
 [dependencies]
 regex.workspace = true
+tempfile = { version = "3", optional = true }
 url.workspace = true
 tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }

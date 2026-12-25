@@ -23,7 +23,7 @@
 use crate::error::{Error, IoContext, Result};
 use crate::net::http::{HttpClient, backoff};
 use crate::progress::Progress;
-use crate::util::fs::{ensure_parent, temp_path_for};
+use crate::storage;
 use crate::util::hash::{Sha1Digest, hex20};
 use sha1::{Digest, Sha1};
 use std::io::SeekFrom;
@@ -188,27 +188,13 @@ impl Downloader {
 
     /// Download one file (with mirror failover, retries and verification).
     pub async fn download_one(&self, task: &DownloadTask) -> Result<u64> {
-        let start = Instant::now();
-        ensure_parent(&task.dest)?;
-        let tmp = temp_path_for(&task.dest);
-        let outcome = self
+        let tmp = storage::stage(&task.dest)?.into_temp_path();
+        let bytes = self
             .download_to(&task.url, &tmp, task.size, task.sha1.as_deref())
-            .await;
-        let bytes = match outcome {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        if task.executable {
-            crate::util::fs::make_executable(&tmp)?;
-        }
-        tokio::fs::rename(&tmp, &task.dest)
-            .await
-            .with_path(&task.dest)?;
+            .await?;
+        storage::prepare_download(&tmp, task.executable)?;
+        storage::publish(tmp, &task.dest)?;
         self.progress.file_done(bytes);
-        let _ = start;
         Ok(bytes)
     }
 
@@ -316,7 +302,6 @@ impl Downloader {
         };
         if let Some(expected) = expected_size {
             if bytes != expected {
-                let _ = tokio::fs::remove_file(tmp).await;
                 return Err(Error::Download {
                     url: url.to_string(),
                     message: format!("size mismatch: expected {expected}, got {bytes}"),
@@ -332,7 +317,6 @@ impl Downloader {
                 None => crate::util::hash::sha1_file(tmp).with_path(tmp)?,
             };
             if !actual.eq_ignore_ascii_case(sha1) {
-                let _ = tokio::fs::remove_file(tmp).await;
                 return Err(Error::Checksum {
                     path: tmp.to_path_buf(),
                     expected: sha1.to_string(),
@@ -400,17 +384,17 @@ impl Downloader {
                     }
                 }
             }
-            if saw_no_range {
-                let _ = tokio::fs::remove_file(tmp).await;
-                continue;
-            }
-            if tried {
+            if tried && !saw_no_range {
                 break;
             }
-            // All candidates cannot resume and we have partial bytes: restart.
-            let _ = tokio::fs::remove_file(tmp).await;
+            // Discard partial bytes while keeping the exclusive staging path.
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(tmp)
+                .await
+                .with_path(tmp)?;
         }
-        let _ = tokio::fs::remove_file(tmp).await;
         Err(last_err.unwrap_or_else(|| Error::Download {
             url: url.to_string(),
             message: "no candidates".into(),
@@ -545,7 +529,10 @@ impl Downloader {
                 .with_path(tmp)
                 .map_err(|e| (e, existing))?
         } else {
-            tokio::fs::File::create(tmp)
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(tmp)
                 .await
                 .with_path(tmp)
                 .map_err(|e| (e, existing))?
@@ -612,7 +599,6 @@ impl Downloader {
         // Preallocate the destination so all segment handles can seek freely.
         let f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
             .truncate(true)
             .open(tmp)
             .with_path(tmp)?;
@@ -654,7 +640,6 @@ impl Downloader {
             }
         }
         if let Some(e) = first_err {
-            let _ = tokio::fs::remove_file(tmp).await;
             return Err(e);
         }
         Ok(total)

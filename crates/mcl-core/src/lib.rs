@@ -33,6 +33,8 @@ pub mod paths;
 mod platform;
 pub mod progress;
 pub mod resolve;
+#[cfg(feature = "storage")]
+pub mod storage;
 pub mod util;
 pub mod version;
 

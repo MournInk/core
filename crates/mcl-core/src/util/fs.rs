@@ -2,7 +2,9 @@
 
 use crate::error::{Error, IoContext, Result};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
+#[cfg(not(feature = "storage"))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,7 +35,7 @@ pub fn ensure_parent(path: impl AsRef<Path>) -> Result<()> {
     }
 }
 
-/// Unique temporary path next to `dest`, e.g. `foo.jar.mcl-1234-7.tmp`.
+/// Unreserved candidate name next to `dest`, e.g. `foo.jar.mcl-1234-7.tmp`.
 pub fn temp_path_for(dest: &Path) -> PathBuf {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -45,39 +47,42 @@ pub fn temp_path_for(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// Atomically write `data` to `path` (temp file + rename).
-///
-/// `fsync` is deliberately not performed: launcher payloads (jars, assets) are
-/// reproducible and verified by checksum, so durability across power loss is not
-/// worth the per-file syscall cost. Metadata files are written the same way.
+#[cfg(feature = "storage")]
+pub use crate::storage::{atomic_write, atomic_write_exec, atomic_write_str};
+
+#[cfg(not(feature = "storage"))]
+/// Atomically write bytes for the minimal build, which excludes the optional
+/// storage dependency.
 pub fn atomic_write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
     let path = path.as_ref();
     ensure_parent(path)?;
     let tmp = temp_path_for(path);
     {
-        let mut f = File::create(&tmp).with_path(&tmp)?;
-        f.write_all(data).with_path(&tmp)?;
-        f.flush().with_path(&tmp)?;
+        let mut file = File::create(&tmp).with_path(&tmp)?;
+        file.write_all(data).with_path(&tmp)?;
+        file.flush().with_path(&tmp)?;
     }
     fs::rename(&tmp, path).with_path(path)?;
     Ok(())
 }
 
-/// Atomically write `data` to `path`, optionally making the file executable.
+#[cfg(not(feature = "storage"))]
+/// Atomically write executable bytes for the minimal build.
 pub fn atomic_write_exec(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
     let path = path.as_ref();
     atomic_write(path, data)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perm = fs::metadata(path).with_path(path)?.permissions();
-        perm.set_mode(0o755);
-        fs::set_permissions(path, perm).with_path(path)?;
+        let mut permissions = fs::metadata(path).with_path(path)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).with_path(path)?;
     }
     Ok(())
 }
 
-/// Atomically write a string.
+#[cfg(not(feature = "storage"))]
+/// Atomically write UTF-8 text for the minimal build.
 pub fn atomic_write_str(path: impl AsRef<Path>, data: &str) -> Result<()> {
     atomic_write(path, data.as_bytes())
 }
