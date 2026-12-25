@@ -190,11 +190,7 @@ impl Launcher {
         }
         let downloader = Downloader::new(http.clone(), config.download.clone(), progress.clone());
         let validation_cache = Arc::new(ValidationCache::open(paths.validation_cache()));
-        let mut platform = Platform::current();
-        // Prefer the OS version string from the actual system for rule matching.
-        if platform.os_version.is_empty() {
-            platform.os_version = "10.0".to_string();
-        }
+        let platform = Platform::current();
         Ok(Self {
             paths,
             http,

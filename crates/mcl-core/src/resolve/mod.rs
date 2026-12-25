@@ -7,7 +7,7 @@ use crate::version::arguments::{Placeholders, evaluate_legacy};
 use crate::version::library::{Coordinate, join_maven_url};
 use crate::version::merge::ResolvedVersion;
 use crate::version::model::{DownloadArtifact, Library};
-use crate::version::rules::{Features, Platform, rules_allow};
+use crate::version::rules::{Features, OsName, Platform, rules_allow};
 use std::path::{Path, PathBuf};
 
 /// Default Maven base URL for libraries without explicit URLs.
@@ -227,6 +227,8 @@ fn native_descriptor(lib: &Library, platform: &Platform) -> Option<NativeLib> {
 /// Everything needed to start the JVM, independent of the auth/session details.
 #[derive(Debug, Clone)]
 pub struct LaunchPlan {
+    /// Target OS for JVM path list formatting.
+    pub target_os: OsName,
     /// Java executable.
     pub java: PathBuf,
     /// JVM arguments, including `-cp`, `-Djava.library.path`, Log4j config, etc.
@@ -259,16 +261,19 @@ impl LaunchPlan {
 
     /// Join the classpath with the platform separator.
     pub fn classpath_string(&self) -> String {
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        let mut s = String::new();
-        for (i, p) in self.classpath.iter().enumerate() {
-            if i > 0 {
-                s.push(sep);
-            }
-            s.push_str(&p.to_string_lossy());
-        }
-        s
+        join_classpath(&self.classpath, self.target_os)
     }
+}
+
+pub(crate) fn join_classpath(entries: &[PathBuf], os: OsName) -> String {
+    let mut value = String::new();
+    for (index, path) in entries.iter().enumerate() {
+        if index > 0 {
+            value.push_str(os.classpath_separator());
+        }
+        value.push_str(&path.to_string_lossy());
+    }
+    value
 }
 
 /// Expand placeholder values for a launch.
@@ -321,6 +326,36 @@ pub fn build_placeholders_with(
     classpath: &str,
     extra: &[(String, String)],
 ) -> Placeholders {
+    build_placeholders_for(
+        OsName::current(),
+        version,
+        paths,
+        game_dir,
+        assets_index,
+        auth,
+        launcher_name,
+        launcher_version,
+        natives_dir,
+        classpath,
+        extra,
+    )
+}
+
+/// Expand launch placeholders for a specific target, including cross-target installs.
+#[allow(clippy::too_many_arguments)]
+pub fn build_placeholders_for(
+    target: OsName,
+    version: &ResolvedVersion,
+    paths: &GamePaths,
+    game_dir: &Path,
+    assets_index: &str,
+    auth: &crate::domain::GameSession,
+    launcher_name: &str,
+    launcher_version: &str,
+    natives_dir: &Path,
+    classpath: &str,
+    extra: &[(String, String)],
+) -> Placeholders {
     let mut p = Placeholders::new();
     p.set("auth_player_name", auth.username.clone());
     // The launcher spec passes the UUID without dashes (32 hex chars); the
@@ -357,7 +392,7 @@ pub fn build_placeholders_with(
     p.set("launcher_name", launcher_name.to_string());
     p.set("launcher_version", launcher_version.to_string());
     p.set("classpath", classpath.to_string());
-    p.set("classpath_separator", if cfg!(windows) { ";" } else { ":" });
+    p.set("classpath_separator", target.classpath_separator());
     p.set(
         "library_directory",
         paths.libraries_dir().to_string_lossy().to_string(),

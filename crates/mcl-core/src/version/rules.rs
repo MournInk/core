@@ -1,4 +1,4 @@
-//! Rule evaluation and platform detection.
+//! Rule evaluation for a supplied target platform.
 //!
 //! Mojang's version metadata gates libraries and arguments with `rules` arrays.
 //! Getting this wrong breaks every non-trivial version, so the evaluator here is
@@ -27,19 +27,11 @@ pub enum OsName {
 }
 
 impl OsName {
-    /// Detected OS of the running process.
-    pub const fn current() -> Self {
-        #[cfg(target_os = "windows")]
-        {
-            OsName::Windows
-        }
-        #[cfg(target_os = "macos")]
-        {
-            OsName::Osx
-        }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        {
-            OsName::Linux
+    /// Separator used by the target JVM for lists of paths.
+    pub const fn classpath_separator(self) -> &'static str {
+        match self {
+            Self::Windows => ";",
+            _ => ":",
         }
     }
 
@@ -80,35 +72,6 @@ pub enum Arch {
 }
 
 impl Arch {
-    /// Detected architecture of the running process.
-    pub const fn current() -> Self {
-        #[cfg(target_arch = "x86")]
-        {
-            Arch::X86
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            Arch::X86_64
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            Arch::Arm64
-        }
-        #[cfg(target_arch = "arm")]
-        {
-            Arch::Arm32
-        }
-        #[cfg(not(any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "arm"
-        )))]
-        {
-            Arch::Unknown
-        }
-    }
-
     /// The string Mojang uses in metadata.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -152,15 +115,6 @@ pub struct Platform {
 }
 
 impl Platform {
-    /// Detect the current platform.
-    pub fn current() -> Self {
-        Self {
-            os: OsName::current(),
-            arch: Arch::current(),
-            os_version: os_version_string(),
-        }
-    }
-
     /// Build a platform explicitly (used by tests and cross-target installs).
     pub fn new(os: OsName, arch: Arch, os_version: impl Into<String>) -> Self {
         Self {
@@ -169,43 +123,6 @@ impl Platform {
             os_version: os_version.into(),
         }
     }
-}
-
-/// Best-effort OS version string, without spawning a process.
-fn os_version_string() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        // `uname -r` equivalent via sysctl would need libc; use the file that the
-        // kernel exposes. Fall back to a permissive default.
-        if let Ok(s) = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist") {
-            if let Some(v) = plist_value(&s, "ProductVersion") {
-                return v;
-            }
-        }
-        "14.0".to_string()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // NT 10.0 covers Windows 10 and 11; Mojang rules rely on the major version.
-        "10.0".to_string()
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-            return s.trim().to_string();
-        }
-        std::env::consts::OS.to_string()
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn plist_value(xml: &str, key: &str) -> Option<String> {
-    let needle = format!("<key>{key}</key>");
-    let start = xml.find(&needle)? + needle.len();
-    let rest = &xml[start..];
-    let s = rest.find("<string>")? + "<string>".len();
-    let e = rest.find("</string>")?;
-    Some(rest[s..e].trim().to_string())
 }
 
 /// Launcher capabilities exposed to `rules[].features`.
@@ -324,12 +241,12 @@ impl Rule {
     pub fn matches(&self, platform: &Platform, features: &Features) -> bool {
         if let Some(os) = &self.os {
             if let Some(name) = &os.name {
-                if OsName::parse(name) != platform.os {
+                if platform.os == OsName::Unknown || OsName::parse(name) != platform.os {
                     return false;
                 }
             }
             if let Some(arch) = &os.arch {
-                if Arch::parse(arch) != platform.arch {
+                if platform.arch == Arch::Unknown || Arch::parse(arch) != platform.arch {
                     return false;
                 }
             }
@@ -388,6 +305,9 @@ fn version_key(v: &str) -> Vec<u64> {
 /// `os.versionRange` is an inclusive numeric range.
 fn version_in_range(actual: &str, range: &VersionRange) -> bool {
     let a = version_key(actual);
+    if a.is_empty() {
+        return false;
+    }
     if let Some(min) = range.min.as_deref() {
         if a < version_key(min) {
             return false;

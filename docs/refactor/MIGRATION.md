@@ -26,3 +26,5 @@ Run cargo fetch --locked and python3 ci/check-host.py to build the standalone ho
 ## Version rules
 
 OS version expressions are compiled during metadata parsing. Hosts constructing OsRule directly can set version with Some(pattern.parse()?) and read the original string with as_str(). Invalid expressions return a diagnostic naming os.version, including inside conditional JVM arguments. Stored JSON and boolean rule evaluation keep the same representation.
+
+Platform::current() collects host facts once. Platform::new accepts a target JVM architecture and OS version including the Windows build. LaunchPlan now carries target_os. Use build_placeholders_for when preparing arguments for another OS.

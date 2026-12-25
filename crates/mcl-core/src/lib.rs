@@ -30,6 +30,7 @@ pub mod modloader;
 #[cfg(feature = "http")]
 pub mod net;
 pub mod paths;
+mod platform;
 pub mod progress;
 pub mod resolve;
 pub mod util;

@@ -20,7 +20,8 @@ use crate::domain::GameSession;
 use crate::error::Result;
 use crate::paths::GamePaths;
 use crate::resolve::{
-    LaunchPlan, build_placeholders_with, ensure_jvm_defaults, evaluate_launch_arguments,
+    LaunchPlan, build_placeholders_for, ensure_jvm_defaults, evaluate_launch_arguments,
+    join_classpath,
 };
 use crate::version::ResolvedVersion;
 use crate::version::model::LoggingClient;
@@ -250,16 +251,9 @@ pub fn build_plan_with_placeholders(
     let classpath = version.classpath(paths, platform, features)?;
     let assets_index = version.asset_index_id();
 
-    let mut classpath_string = String::new();
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    for (i, p) in classpath.iter().enumerate() {
-        if i > 0 {
-            classpath_string.push(sep);
-        }
-        classpath_string.push_str(&p.to_string_lossy());
-    }
-
-    let placeholders = build_placeholders_with(
+    let classpath_string = join_classpath(&classpath, platform.os);
+    let placeholders = build_placeholders_for(
+        platform.os,
         version,
         paths,
         &game_dir,
@@ -324,6 +318,7 @@ pub fn build_plan_with_placeholders(
     let env = options.env.clone();
 
     Ok(LaunchPlan {
+        target_os: platform.os,
         java: java.to_path_buf(),
         jvm_args,
         main_class: version.main_class.clone(),
@@ -365,6 +360,41 @@ pub fn to_command_spec(plan: LaunchPlan) -> CommandSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classpath_and_placeholders_follow_target_platform() {
+        use crate::version::{self, Arch, OsName};
+        let json = version::parse_version(
+            br#"{
+            "id":"test","mainClass":"Main","libraries":[{"name":"g:a:1"}],
+            "arguments":{"jvm":["-Dsep=${classpath_separator}","-cp","${classpath}"]}
+        }"#,
+        )
+        .unwrap();
+        let resolved = version::merge_chain(&[("test".into(), json)]).unwrap();
+        for (os, sep) in [
+            (OsName::Windows, ";"),
+            (OsName::Linux, ":"),
+            (OsName::Osx, ":"),
+        ] {
+            let plan = build_plan(
+                &resolved,
+                &GamePaths::new("game"),
+                &Platform::new(os, Arch::X86_64, ""),
+                &Features::default(),
+                &GameSession::offline("Alex"),
+                Path::new("java"),
+                21,
+                &JavaOptions::default(),
+                None,
+            )
+            .unwrap();
+            assert!(plan.jvm_args.contains(&format!("-Dsep={sep}")));
+            let cp = plan.classpath_string();
+            assert!(cp.contains(&format!(".jar{sep}")));
+            assert!(plan.jvm_args.contains(&cp));
+        }
+    }
 
     #[test]
     fn heap_recommendation_is_clamped() {
