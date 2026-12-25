@@ -18,7 +18,7 @@ use crate::util::fs::FileStamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const CACHE_VERSION: u8 = 1;
 
@@ -42,12 +42,8 @@ struct CacheFile {
 #[derive(Debug, Deserialize)]
 struct LegacyStamp {
     size: u64,
-    #[serde(default, alias = "mtime")]
-    mtime_ns: Option<u128>,
-    #[serde(default)]
-    valid: Option<bool>,
-    #[serde(default)]
-    sha1: Option<String>,
+    mtime_ns: u128,
+    valid: bool,
 }
 
 #[derive(Debug)]
@@ -79,21 +75,12 @@ fn decode_cache(bytes: &[u8]) -> Option<(HashMap<String, Stamp>, bool)> {
         let Ok(stamp) = serde_json::from_value::<LegacyStamp>(value.clone()) else {
             continue;
         };
-        let Some(mtime_ns) = stamp.mtime_ns else {
-            continue;
-        };
-        let valid = stamp.valid.unwrap_or_else(|| {
-            stamp
-                .sha1
-                .as_deref()
-                .is_some_and(|checksum| crate::integrity::from_hex(checksum).is_some())
-        });
         entries.insert(
             path.clone(),
             Stamp {
                 size: stamp.size,
-                mtime_ns,
-                valid,
+                mtime_ns: stamp.mtime_ns,
+                valid: stamp.valid,
             },
         );
     }
@@ -103,9 +90,9 @@ fn decode_cache(bytes: &[u8]) -> Option<(HashMap<String, Stamp>, bool)> {
 /// A persistent `(size, mtime) -> validity` cache.
 pub struct ValidationCache {
     path: PathBuf,
-    /// Lazy loading keeps launcher construction cheap for commands that never
-    /// validate a file. The same lock serializes loading, updates, and flushes.
-    state: Mutex<Option<CacheState>>,
+    /// Lazy loading keeps launcher construction cheap. Hot lookups share the
+    /// read lock while updates, migrations, pruning and flushes take the write lock.
+    state: RwLock<Option<CacheState>>,
 }
 
 impl ValidationCache {
@@ -116,12 +103,19 @@ impl ValidationCache {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            state: Mutex::new(None),
+            state: RwLock::new(None),
         }
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, Option<CacheState>> {
-        match self.state.lock() {
+    fn read_state(&self) -> RwLockReadGuard<'_, Option<CacheState>> {
+        match self.state.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, Option<CacheState>> {
+        match self.state.write() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         }
@@ -138,20 +132,45 @@ impl ValidationCache {
     }
 
     fn get(&self, path: &str) -> Option<Stamp> {
-        let mut state = self.lock_state();
+        {
+            let state = self.read_state();
+            if let Some(state) = state.as_ref() {
+                return state.entries.get(path).copied();
+            }
+        }
+
+        let mut state = self.write_state();
         self.ensure_loaded(&mut state).entries.get(path).copied()
     }
 
     fn insert(&self, path: String, stamp: Stamp) {
-        let mut state = self.lock_state();
+        let mut state = self.write_state();
         let state = self.ensure_loaded(&mut state);
         state.entries.insert(path, stamp);
         state.dirty = true;
     }
 
+    fn mark_stamp(&self, path: &Path, stamp: FileStamp, valid: bool) {
+        self.insert(
+            path.to_string_lossy().into_owned(),
+            Stamp {
+                size: stamp.size,
+                mtime_ns: stamp.mtime_ns,
+                valid,
+            },
+        );
+    }
+
     /// Number of cached entries.
     pub fn len(&self) -> usize {
-        let mut state = self.lock_state();
+        {
+            let state = self.read_state();
+            if let Some(state) = state.as_ref() {
+                return state.entries.len();
+            }
+        }
+
+        let mut state = self.write_state();
         self.ensure_loaded(&mut state).entries.len()
     }
 
@@ -185,34 +204,20 @@ impl ValidationCache {
     /// Record a file as verified.
     pub fn mark_valid(&self, path: &Path) {
         if let Ok(Some(stamp)) = FileStamp::read(path) {
-            self.insert(
-                path.to_string_lossy().into_owned(),
-                Stamp {
-                    size: stamp.size,
-                    mtime_ns: stamp.mtime_ns,
-                    valid: true,
-                },
-            );
+            self.mark_stamp(path, stamp, true);
         }
     }
 
     /// Record a file as verified with an explicit validation flag.
     pub fn mark(&self, path: &Path, valid: bool) {
         if let Ok(Some(stamp)) = FileStamp::read(path) {
-            self.insert(
-                path.to_string_lossy().into_owned(),
-                Stamp {
-                    size: stamp.size,
-                    mtime_ns: stamp.mtime_ns,
-                    valid,
-                },
-            );
+            self.mark_stamp(path, stamp, valid);
         }
     }
 
     /// Remove stale entries (files that no longer exist). Returns removed count.
     pub fn prune(&self) -> usize {
-        let mut state = self.lock_state();
+        let mut state = self.write_state();
         let state = self.ensure_loaded(&mut state);
         let before = state.entries.len();
         state.entries.retain(|path, _| Path::new(path).exists());
@@ -223,7 +228,7 @@ impl ValidationCache {
 
     /// Persist if anything changed. Atomic (temp + rename).
     pub fn persist(&self) -> Result<()> {
-        let mut guard = self.lock_state();
+        let mut guard = self.write_state();
         let state = self.ensure_loaded(&mut guard);
         if !state.dirty {
             return Ok(());
@@ -293,12 +298,12 @@ impl Validator {
                 let actual = crate::util::hash::sha1_file(&task.dest)
                     .map_err(|e| crate::Error::io(&task.dest, e))?;
                 let ok = actual.eq_ignore_ascii_case(expected);
-                self.cache.mark(&task.dest, ok);
+                self.cache.mark_stamp(&task.dest, stamp, ok);
                 Ok(ok)
             }
             None => {
                 // No checksum available: size match is the best we can do.
-                self.cache.mark_valid(&task.dest);
+                self.cache.mark_stamp(&task.dest, stamp, true);
                 Ok(true)
             }
         }
@@ -338,7 +343,9 @@ mod tests {
             executable: false,
         };
         assert!(!validator.check(&task).unwrap());
+        crate::util::fs::reset_file_stamp_read_count();
         assert!(validator.force_check(&task).unwrap());
+        assert_eq!(crate::util::fs::file_stamp_read_count(), 1);
         assert!(validator.check(&task).unwrap());
         // Size mismatch invalidates.
         let bad = DownloadTask {
@@ -392,6 +399,40 @@ mod tests {
     }
 
     #[test]
+    fn cold_and_hot_cache_checks_read_one_file_stamp_each() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("artifact.bin");
+        std::fs::write(&path, b"known bytes").unwrap();
+        let cache = ValidationCache::open(directory.path().join("validation.json"));
+        let validator = Validator::new(cache);
+        let task = DownloadTask {
+            url: "unused".into(),
+            dest: path.clone(),
+            size: Some(b"known bytes".len() as u64),
+            sha1: Some(crate::integrity::sha1_hex(b"known bytes")),
+            executable: false,
+        };
+
+        crate::util::fs::reset_file_stamp_read_count();
+        assert!(!validator.check(&task).unwrap());
+        assert_eq!(crate::util::fs::file_stamp_read_count(), 1);
+
+        assert!(validator.force_check(&task).unwrap());
+
+        let size_only = DownloadTask {
+            sha1: None,
+            ..task.clone()
+        };
+        assert!(validator.force_check(&size_only).unwrap());
+
+        for _ in 0..3 {
+            crate::util::fs::reset_file_stamp_read_count();
+            assert!(validator.check(&task).unwrap());
+            assert_eq!(crate::util::fs::file_stamp_read_count(), 1);
+        }
+    }
+
+    #[test]
     fn checksum_mismatch_marks_invalid() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f.bin");
@@ -413,15 +454,15 @@ mod tests {
     fn reads_legacy_stamps_and_migrates_them_on_flush() {
         let directory = tempfile::tempdir().unwrap();
         let valid_path = directory.path().join("legacy-valid.bin");
-        let checksum_path = directory.path().join("legacy-checksum.bin");
+        let invalid_path = directory.path().join("legacy-invalid.bin");
         let incomplete_path = directory.path().join("legacy-incomplete.bin");
         std::fs::write(&valid_path, b"abc").unwrap();
-        std::fs::write(&checksum_path, b"abc").unwrap();
+        std::fs::write(&invalid_path, b"abc").unwrap();
         std::fs::write(&incomplete_path, b"abc").unwrap();
         let valid_stamp = FileStamp::read(&valid_path).unwrap().unwrap();
-        let checksum_stamp = FileStamp::read(&checksum_path).unwrap().unwrap();
+        let invalid_stamp = FileStamp::read(&invalid_path).unwrap().unwrap();
         let valid_key = valid_path.to_string_lossy();
-        let checksum_key = checksum_path.to_string_lossy();
+        let invalid_key = invalid_path.to_string_lossy();
         let incomplete_key = incomplete_path.to_string_lossy();
         let legacy = serde_json::json!({
             valid_key.as_ref(): {
@@ -429,10 +470,10 @@ mod tests {
                 "mtime_ns": valid_stamp.mtime_ns,
                 "valid": true
             },
-            checksum_key.as_ref(): {
-                "size": checksum_stamp.size,
-                "mtime_ns": checksum_stamp.mtime_ns,
-                "sha1": crate::integrity::sha1_hex(b"abc")
+            invalid_key.as_ref(): {
+                "size": invalid_stamp.size,
+                "mtime_ns": invalid_stamp.mtime_ns,
+                "valid": false
             },
             incomplete_key.as_ref(): {
                 "size": 3,
@@ -445,7 +486,7 @@ mod tests {
         let cache = ValidationCache::open(&cache_path);
         assert_eq!(cache.len(), 2, "incomplete entries are skipped");
         assert!(cache.is_fresh_with_stamp(&valid_path, valid_stamp));
-        assert!(cache.is_fresh_with_stamp(&checksum_path, checksum_stamp));
+        assert!(!cache.is_fresh_with_stamp(&invalid_path, invalid_stamp));
         cache.persist().unwrap();
 
         let migrated: CacheFile =

@@ -1,6 +1,8 @@
 //! Filesystem helpers: atomic writes, safe joins, cheap validation.
 
 use crate::error::{Error, IoContext, Result};
+#[cfg(all(test, feature = "install"))]
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 #[cfg(not(feature = "storage"))]
@@ -9,6 +11,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(test, feature = "install"))]
+std::thread_local! {
+    static FILE_STAMP_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "install"))]
+pub(crate) fn reset_file_stamp_read_count() {
+    FILE_STAMP_READS.with(|reads| reads.set(0));
+}
+
+#[cfg(all(test, feature = "install"))]
+pub(crate) fn file_stamp_read_count() -> u64 {
+    FILE_STAMP_READS.with(Cell::get)
+}
 
 /// Create a directory and all parents, tolerating concurrent creation.
 ///
@@ -112,6 +129,9 @@ impl FileStamp {
     /// Read the stamp of `path`, or `None` if it does not exist.
     #[inline]
     pub fn read(path: &Path) -> io::Result<Option<FileStamp>> {
+        #[cfg(all(test, feature = "install"))]
+        FILE_STAMP_READS.with(|reads| reads.set(reads.get() + 1));
+
         match fs::metadata(path) {
             Ok(m) => Ok(Some(FileStamp {
                 size: m.len(),
