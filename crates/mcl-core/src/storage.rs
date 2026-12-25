@@ -27,6 +27,8 @@ fn stage_with_mode(destination: &Path, mode: u32) -> Result<NamedTempFile> {
             .set_permissions(std::fs::Permissions::from_mode(mode))
             .with_path(destination)?;
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(file)
 }
 
