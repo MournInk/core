@@ -7,10 +7,10 @@
 //! vanilla launcher and every other launcher uses; `force_verify` re-hashes
 //! everything for the paranoid.
 //!
-//! The index is stored as a compact JSON document under `<game>/mcl/validation.json`
-//! and rewritten atomically (temp + rename) — an interrupted write can never
-//! corrupt it. In-memory it is a `HashMap` behind a `RwLock`, so concurrent
-//! installer tasks can validate in parallel without contention on the hot path.
+//! The index is stored as a versioned JSON document under
+//! `<game>/mcl/validation.json` and rewritten atomically. Older bare-map files
+//! are accepted and migrated on the next flush. In-memory updates and flushes
+//! share one lock so a concurrent mark cannot be lost after a snapshot.
 
 use crate::error::Result;
 use crate::net::download::DownloadTask;
@@ -18,7 +18,9 @@ use crate::util::fs::FileStamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, MutexGuard};
+
+const CACHE_VERSION: u8 = 1;
 
 /// One cached validation record.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -31,78 +33,131 @@ struct Stamp {
     valid: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct CacheFile {
+    version: u8,
+    entries: HashMap<String, Stamp>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyStamp {
+    size: u64,
+    #[serde(default, alias = "mtime")]
+    mtime_ns: Option<u128>,
+    #[serde(default)]
+    valid: Option<bool>,
+    #[serde(default)]
+    sha1: Option<String>,
+}
+
+#[derive(Debug)]
+struct CacheState {
+    entries: HashMap<String, Stamp>,
+    dirty: bool,
+}
+
+fn decode_cache(bytes: &[u8]) -> Option<(HashMap<String, Stamp>, bool)> {
+    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let object = value.as_object()?;
+
+    if let Some(version) = object.get("version").and_then(serde_json::Value::as_u64) {
+        if version != u64::from(CACHE_VERSION) {
+            return None;
+        }
+        let entries = object.get("entries")?.as_object()?;
+        let mut decoded = HashMap::with_capacity(entries.len());
+        for (path, value) in entries {
+            if let Ok(stamp) = serde_json::from_value::<Stamp>(value.clone()) {
+                decoded.insert(path.clone(), stamp);
+            }
+        }
+        return Some((decoded, false));
+    }
+
+    let mut entries = HashMap::with_capacity(object.len());
+    for (path, value) in object {
+        let Ok(stamp) = serde_json::from_value::<LegacyStamp>(value.clone()) else {
+            continue;
+        };
+        let Some(mtime_ns) = stamp.mtime_ns else {
+            continue;
+        };
+        let valid = stamp.valid.unwrap_or_else(|| {
+            stamp
+                .sha1
+                .as_deref()
+                .is_some_and(|checksum| crate::integrity::from_hex(checksum).is_some())
+        });
+        entries.insert(
+            path.clone(),
+            Stamp {
+                size: stamp.size,
+                mtime_ns,
+                valid,
+            },
+        );
+    }
+    Some((entries, true))
+}
+
 /// A persistent `(size, mtime) -> validity` cache.
 pub struct ValidationCache {
     path: PathBuf,
-    /// `None` until the on-disk index is first needed. Lazy loading keeps
-    /// `Launcher::new` cheap for commands that never validate a file.
-    entries: RwLock<Option<HashMap<String, Stamp>>>,
-    dirty: RwLock<bool>,
+    /// Lazy loading keeps launcher construction cheap for commands that never
+    /// validate a file. The same lock serializes loading, updates, and flushes.
+    state: Mutex<Option<CacheState>>,
 }
 
 impl ValidationCache {
     /// Open or create the cache at `path`.
     ///
-    /// The JSON index is loaded lazily on first access.
+    /// Missing or malformed files start as an empty cache. A later update can
+    /// rebuild a malformed file through the normal atomic flush.
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            entries: RwLock::new(None),
-            dirty: RwLock::new(false),
+            state: Mutex::new(None),
         }
     }
 
-    /// Load the on-disk map once, if it has not been loaded yet.
-    fn ensure_loaded(&self) {
-        if self.entries.read().map(|m| m.is_some()).unwrap_or(false) {
-            return;
-        }
-        let mut guard = match self.entries.write() {
+    fn lock_state(&self) -> MutexGuard<'_, Option<CacheState>> {
+        match self.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
-        };
-        if guard.is_none() {
-            let map = match std::fs::read(&self.path) {
-                Ok(bytes) => {
-                    serde_json::from_slice::<HashMap<String, Stamp>>(&bytes).unwrap_or_default()
-                }
-                Err(_) => HashMap::new(),
-            };
-            *guard = Some(map);
         }
+    }
+
+    fn ensure_loaded<'a>(&self, state: &'a mut Option<CacheState>) -> &'a mut CacheState {
+        state.get_or_insert_with(|| {
+            let (entries, dirty) = match std::fs::read(&self.path) {
+                Ok(bytes) => decode_cache(&bytes).unwrap_or_default(),
+                Err(_) => (HashMap::new(), false),
+            };
+            CacheState { entries, dirty }
+        })
+    }
+
+    fn get(&self, path: &str) -> Option<Stamp> {
+        let mut state = self.lock_state();
+        self.ensure_loaded(&mut state).entries.get(path).copied()
+    }
+
+    fn insert(&self, path: String, stamp: Stamp) {
+        let mut state = self.lock_state();
+        let state = self.ensure_loaded(&mut state);
+        state.entries.insert(path, stamp);
+        state.dirty = true;
     }
 
     /// Number of cached entries.
     pub fn len(&self) -> usize {
-        self.ensure_loaded();
-        self.entries
-            .read()
-            .ok()
-            .and_then(|m| m.as_ref().map(HashMap::len))
-            .unwrap_or(0)
+        let mut state = self.lock_state();
+        self.ensure_loaded(&mut state).entries.len()
     }
 
     /// True when the cache is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Look up a stamp.
-    fn get(&self, path: &str) -> Option<Stamp> {
-        self.ensure_loaded();
-        self.entries.read().ok()?.as_ref()?.get(path).copied()
-    }
-
-    fn insert(&self, path: String, stamp: Stamp) {
-        self.ensure_loaded();
-        if let Ok(mut map) = self.entries.write() {
-            if let Some(map) = map.as_mut() {
-                map.insert(path, stamp);
-            }
-        }
-        if let Ok(mut d) = self.dirty.write() {
-            *d = true;
-        }
     }
 
     /// Return `true` when the cached record matches `actual` and the file was
@@ -129,12 +184,12 @@ impl ValidationCache {
 
     /// Record a file as verified.
     pub fn mark_valid(&self, path: &Path) {
-        if let Ok(Some(st)) = FileStamp::read(path) {
+        if let Ok(Some(stamp)) = FileStamp::read(path) {
             self.insert(
                 path.to_string_lossy().into_owned(),
                 Stamp {
-                    size: st.size,
-                    mtime_ns: st.mtime_ns,
+                    size: stamp.size,
+                    mtime_ns: stamp.mtime_ns,
                     valid: true,
                 },
             );
@@ -143,12 +198,12 @@ impl ValidationCache {
 
     /// Record a file as verified with an explicit validation flag.
     pub fn mark(&self, path: &Path, valid: bool) {
-        if let Ok(Some(st)) = FileStamp::read(path) {
+        if let Ok(Some(stamp)) = FileStamp::read(path) {
             self.insert(
                 path.to_string_lossy().into_owned(),
                 Stamp {
-                    size: st.size,
-                    mtime_ns: st.mtime_ns,
+                    size: stamp.size,
+                    mtime_ns: stamp.mtime_ns,
                     valid,
                 },
             );
@@ -157,44 +212,30 @@ impl ValidationCache {
 
     /// Remove stale entries (files that no longer exist). Returns removed count.
     pub fn prune(&self) -> usize {
-        self.ensure_loaded();
-        let Ok(mut map) = self.entries.write() else {
-            return 0;
-        };
-        let Some(map) = map.as_mut() else {
-            return 0;
-        };
-        let before = map.len();
-        map.retain(|k, _| Path::new(k).exists());
-        let removed = before - map.len();
-        if removed > 0 {
-            if let Ok(mut d) = self.dirty.write() {
-                *d = true;
-            }
-        }
+        let mut state = self.lock_state();
+        let state = self.ensure_loaded(&mut state);
+        let before = state.entries.len();
+        state.entries.retain(|path, _| Path::new(path).exists());
+        let removed = before - state.entries.len();
+        state.dirty |= removed > 0;
         removed
     }
 
     /// Persist if anything changed. Atomic (temp + rename).
     pub fn persist(&self) -> Result<()> {
-        let dirty = self.dirty.read().map(|d| *d).unwrap_or(false);
-        if !dirty {
+        let mut guard = self.lock_state();
+        let state = self.ensure_loaded(&mut guard);
+        if !state.dirty {
             return Ok(());
         }
-        self.ensure_loaded();
-        let guard = self
-            .entries
-            .read()
-            .map_err(|_| crate::Error::other("validation cache lock poisoned"))?;
-        let map = guard
-            .as_ref()
-            .ok_or_else(|| crate::Error::other("validation cache was not loaded"))?;
-        let bytes = serde_json::to_vec(map)?;
-        drop(guard);
+
+        let file = CacheFile {
+            version: CACHE_VERSION,
+            entries: state.entries.clone(),
+        };
+        let bytes = serde_json::to_vec(&file)?;
         crate::util::fs::atomic_write(&self.path, &bytes)?;
-        if let Ok(mut d) = self.dirty.write() {
-            *d = false;
-        }
+        state.dirty = false;
         Ok(())
     }
 }
@@ -277,6 +318,7 @@ impl Validator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn freshness_tracks_mtime() {
@@ -365,5 +407,127 @@ mod tests {
         };
         assert!(!validator.force_check(&task).unwrap());
         assert!(!validator.check(&task).unwrap());
+    }
+
+    #[test]
+    fn reads_legacy_stamps_and_migrates_them_on_flush() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid_path = directory.path().join("legacy-valid.bin");
+        let checksum_path = directory.path().join("legacy-checksum.bin");
+        let incomplete_path = directory.path().join("legacy-incomplete.bin");
+        std::fs::write(&valid_path, b"abc").unwrap();
+        std::fs::write(&checksum_path, b"abc").unwrap();
+        std::fs::write(&incomplete_path, b"abc").unwrap();
+        let valid_stamp = FileStamp::read(&valid_path).unwrap().unwrap();
+        let checksum_stamp = FileStamp::read(&checksum_path).unwrap().unwrap();
+        let valid_key = valid_path.to_string_lossy();
+        let checksum_key = checksum_path.to_string_lossy();
+        let incomplete_key = incomplete_path.to_string_lossy();
+        let legacy = serde_json::json!({
+            valid_key.as_ref(): {
+                "size": valid_stamp.size,
+                "mtime_ns": valid_stamp.mtime_ns,
+                "valid": true
+            },
+            checksum_key.as_ref(): {
+                "size": checksum_stamp.size,
+                "mtime_ns": checksum_stamp.mtime_ns,
+                "sha1": crate::integrity::sha1_hex(b"abc")
+            },
+            incomplete_key.as_ref(): {
+                "size": 3,
+                "valid": true
+            }
+        });
+        let cache_path = directory.path().join("validation.json");
+        std::fs::write(&cache_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let cache = ValidationCache::open(&cache_path);
+        assert_eq!(cache.len(), 2, "incomplete entries are skipped");
+        assert!(cache.is_fresh_with_stamp(&valid_path, valid_stamp));
+        assert!(cache.is_fresh_with_stamp(&checksum_path, checksum_stamp));
+        cache.persist().unwrap();
+
+        let migrated: CacheFile =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(migrated.version, CACHE_VERSION);
+        assert_eq!(migrated.entries.len(), 2);
+        assert_eq!(ValidationCache::open(cache_path).len(), 2);
+    }
+
+    #[test]
+    fn corrupt_cache_is_preserved_until_an_update_can_replace_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("validation.json");
+        let original = b"{ malformed cache";
+        std::fs::write(&cache_path, original).unwrap();
+
+        let cache = ValidationCache::open(&cache_path);
+        assert!(cache.is_empty());
+        cache.persist().unwrap();
+        assert_eq!(std::fs::read(&cache_path).unwrap(), original);
+
+        let artifact = directory.path().join("artifact.bin");
+        std::fs::write(&artifact, b"replacement").unwrap();
+        cache.mark_valid(&artifact);
+        cache.persist().unwrap();
+        let rebuilt: CacheFile =
+            serde_json::from_slice(&std::fs::read(cache_path).unwrap()).unwrap();
+        assert_eq!(rebuilt.version, CACHE_VERSION);
+        assert_eq!(rebuilt.entries.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_marks_and_flushes_retain_every_successful_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("validation.json");
+        let cache = Arc::new(ValidationCache::open(&cache_path));
+        let paths: Vec<_> = (0..24)
+            .map(|index| {
+                let path = directory.path().join(format!("file-{index}.bin"));
+                std::fs::write(&path, format!("content-{index}")).unwrap();
+                path
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            for path in &paths {
+                let cache = Arc::clone(&cache);
+                scope.spawn(move || {
+                    cache.mark_valid(path);
+                    cache.persist().unwrap();
+                });
+            }
+        });
+        cache.persist().unwrap();
+
+        let reopened = ValidationCache::open(cache_path);
+        assert_eq!(reopened.len(), paths.len());
+        for path in &paths {
+            assert!(reopened.is_fresh(path), "lost cache entry for {path:?}");
+        }
+    }
+
+    #[test]
+    fn prune_removes_missing_files_and_persists_remaining_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("validation.json");
+        let retained = directory.path().join("retained.bin");
+        let removed = directory.path().join("removed.bin");
+        std::fs::write(&retained, b"keep").unwrap();
+        std::fs::write(&removed, b"drop").unwrap();
+        let cache = ValidationCache::open(&cache_path);
+        cache.mark_valid(&retained);
+        cache.mark_valid(&removed);
+        cache.persist().unwrap();
+
+        std::fs::remove_file(&removed).unwrap();
+        assert_eq!(cache.prune(), 1);
+        assert_eq!(cache.prune(), 0);
+        cache.persist().unwrap();
+
+        let reopened = ValidationCache::open(cache_path);
+        assert_eq!(reopened.len(), 1);
+        assert!(reopened.is_fresh(&retained));
     }
 }
