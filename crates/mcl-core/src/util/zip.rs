@@ -10,6 +10,10 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+const MAX_IN_MEMORY_ENTRY_SIZE: u64 = 16 * 1024 * 1024;
+const MAX_EXTRACTED_ENTRY_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_EXTRACTED_SIZE: u64 = 512 * 1024 * 1024;
+
 /// One central-directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipEntry {
@@ -33,6 +37,11 @@ impl ZipEntry {
     /// True when the entry represents a directory.
     pub fn is_dir(&self) -> bool {
         self.name.ends_with('/')
+    }
+
+    /// True when Unix metadata marks this entry as a symbolic link.
+    pub fn is_symlink(&self) -> bool {
+        self.unix_mode & 0o170000 == 0o120000
     }
 }
 
@@ -80,25 +89,69 @@ impl ZipArchive {
     }
 
     /// Read one entry fully into memory and verify its CRC at end of stream.
+    /// Entries larger than 16 MiB are rejected.
     pub fn read_entry(&mut self, name: &str) -> Result<Vec<u8>> {
         let index = self
             .entries
             .iter()
             .position(|entry| entry.name == name)
             .ok_or_else(|| Error::Zip(format!("entry '{name}' not found")))?;
+        let size = self.entries[index].uncompressed_size;
+        if size > MAX_IN_MEMORY_ENTRY_SIZE {
+            return Err(Error::Zip(format!(
+                "entry '{name}' exceeds the {MAX_IN_MEMORY_ENTRY_SIZE}-byte in-memory limit"
+            )));
+        }
         let mut entry = self
             .archive
             .by_index(index)
             .map_err(|error| Error::Zip(format!("entry '{name}': {error}")))?;
-        let mut output = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
-        entry
-            .read_to_end(&mut output)
-            .map_err(|error| entry_read_error(name, error))?;
+        let mut output = Vec::with_capacity(size as usize);
+        {
+            let mut limited_entry = entry.by_ref().take(MAX_IN_MEMORY_ENTRY_SIZE);
+            limited_entry
+                .read_to_end(&mut output)
+                .map_err(|error| entry_read_error(name, error))?;
+        }
+        if output.len() as u64 == MAX_IN_MEMORY_ENTRY_SIZE {
+            let mut extra = [0u8; 1];
+            if entry
+                .read(&mut extra)
+                .map_err(|error| entry_read_error(name, error))?
+                != 0
+            {
+                return Err(Error::Zip(format!(
+                    "entry '{name}' exceeds the {MAX_IN_MEMORY_ENTRY_SIZE}-byte in-memory limit"
+                )));
+            }
+        }
+        if output.len() as u64 != size {
+            return Err(Error::Zip(format!(
+                "size mismatch for '{name}': got {} bytes, expected {size}",
+                output.len()
+            )));
+        }
         Ok(output)
     }
 
     /// Stream one entry into a writer and verify its CRC at end of stream.
+    /// Entries larger than 256 MiB are rejected.
     pub fn copy_entry(&mut self, entry: &ZipEntry, output: &mut dyn Write) -> Result<u64> {
+        self.copy_entry_with_limit(entry, output, MAX_EXTRACTED_ENTRY_SIZE)
+    }
+
+    fn copy_entry_with_limit(
+        &mut self,
+        entry: &ZipEntry,
+        output: &mut dyn Write,
+        max_output_size: u64,
+    ) -> Result<u64> {
+        if entry.uncompressed_size > max_output_size {
+            return Err(Error::Zip(format!(
+                "entry '{}' exceeds the {max_output_size}-byte extraction limit",
+                entry.name
+            )));
+        }
         let index = self
             .entries
             .iter()
@@ -113,8 +166,24 @@ impl ZipArchive {
             .archive
             .by_index(index)
             .map_err(|error| Error::Zip(format!("entry '{}': {error}", entry.name)))?;
-        let copied =
-            io::copy(&mut source, output).map_err(|error| entry_read_error(&entry.name, error))?;
+        let copied = {
+            let mut limited_source = source.by_ref().take(max_output_size);
+            io::copy(&mut limited_source, output)
+                .map_err(|error| entry_read_error(&entry.name, error))?
+        };
+        if copied == max_output_size {
+            let mut extra = [0u8; 1];
+            if source
+                .read(&mut extra)
+                .map_err(|error| entry_read_error(&entry.name, error))?
+                != 0
+            {
+                return Err(Error::Zip(format!(
+                    "entry '{}' exceeds the {max_output_size}-byte extraction limit",
+                    entry.name
+                )));
+            }
+        }
         if copied != entry.uncompressed_size {
             return Err(Error::Zip(format!(
                 "size mismatch for '{}': got {copied} bytes, expected {}",
@@ -124,11 +193,72 @@ impl ZipArchive {
         Ok(copied)
     }
 
-    /// Extract file entries below dest, excluding matching name prefixes.
-    /// Returns the number of files written.
+    /// Extract safe file entries below dest, excluding matching name prefixes.
+    /// Returns the number of files written. Symbolic links are rejected, files
+    /// are limited to 256 MiB each, and total output is limited to 512 MiB.
     pub fn extract_all(&mut self, dest: &Path, exclude_prefixes: &[&str]) -> Result<usize> {
+        self.extract_all_with_limits(
+            dest,
+            exclude_prefixes,
+            MAX_EXTRACTED_ENTRY_SIZE,
+            MAX_ARCHIVE_EXTRACTED_SIZE,
+        )
+    }
+
+    fn extract_all_with_limits(
+        &mut self,
+        dest: &Path,
+        exclude_prefixes: &[&str],
+        max_entry_size: u64,
+        max_archive_size: u64,
+    ) -> Result<usize> {
         let mut count = 0usize;
         let entries = self.entries.clone();
+
+        let mut declared_size = 0u64;
+        for entry in &entries {
+            if entry.is_dir() {
+                continue;
+            }
+            if exclude_prefixes
+                .iter()
+                .any(|prefix| entry.name.starts_with(prefix))
+            {
+                continue;
+            }
+            if entry.is_symlink() {
+                return Err(Error::Zip(format!(
+                    "symbolic link entry '{}' is not allowed",
+                    entry.name
+                )));
+            }
+            let output_path = safe_join(dest, &entry.name)?;
+            reject_existing_symlink_components(dest, Path::new(&entry.name))?;
+            if let Ok(metadata) = std::fs::symlink_metadata(&output_path) {
+                if metadata.is_dir() {
+                    return Err(Error::Zip(format!(
+                        "extraction output '{}' is an existing directory",
+                        output_path.display()
+                    )));
+                }
+            }
+            if entry.uncompressed_size > max_entry_size {
+                return Err(Error::Zip(format!(
+                    "entry '{}' exceeds the {max_entry_size}-byte extraction limit",
+                    entry.name
+                )));
+            }
+            declared_size = declared_size
+                .checked_add(entry.uncompressed_size)
+                .ok_or_else(|| Error::Zip("archive extraction size overflow".to_string()))?;
+            if declared_size > max_archive_size {
+                return Err(Error::Zip(format!(
+                    "archive exceeds the {max_archive_size}-byte extraction limit"
+                )));
+            }
+        }
+
+        let mut total_written = 0u64;
         for entry in &entries {
             if entry.is_dir()
                 || exclude_prefixes
@@ -139,16 +269,28 @@ impl ZipArchive {
             }
 
             let output_path = safe_join(dest, &entry.name)?;
+            reject_existing_symlink_components(dest, Path::new(&entry.name))?;
             ensure_parent(&output_path)?;
             let mut output = File::create(&output_path).with_path(&output_path)?;
             let result = self
-                .copy_entry(entry, &mut output)
-                .and_then(|_| output.flush().with_path(&output_path));
-            if let Err(error) = result {
-                drop(output);
-                let _ = std::fs::remove_file(&output_path);
-                return Err(error);
-            }
+                .copy_entry_with_limit(
+                    entry,
+                    &mut output,
+                    max_entry_size.min(max_archive_size - total_written),
+                )
+                .and_then(|copied| {
+                    output.flush().with_path(&output_path)?;
+                    Ok(copied)
+                });
+            let copied = match result {
+                Ok(copied) => copied,
+                Err(error) => {
+                    drop(output);
+                    let _ = std::fs::remove_file(&output_path);
+                    return Err(error);
+                }
+            };
+            total_written += copied;
 
             #[cfg(unix)]
             if entry.unix_mode & 0o111 != 0 {
@@ -163,6 +305,37 @@ impl ZipArchive {
         }
         Ok(count)
     }
+}
+
+fn reject_existing_symlink_components(root: &Path, relative: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(Error::Zip(format!(
+                "extraction root '{}' is a symbolic link",
+                root.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::io(root, error)),
+    }
+
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::Zip(format!(
+                    "extraction path traverses existing symbolic link '{}'",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(Error::io(&current, error)),
+        }
+    }
+    Ok(())
 }
 
 #[allow(deprecated)]
@@ -265,6 +438,175 @@ mod tests {
         assert!(!output.join("unsupported.bin").exists());
     }
 
+    #[test]
+    fn rejects_symlink_entries_before_creating_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("symlink.zip");
+        write_archive(
+            &archive_path,
+            &[("link", b"../../outside", zip::CompressionMethod::Stored)],
+        );
+        mark_first_entry_as_symlink(&archive_path);
+
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+        assert!(archive.entries()[0].is_symlink());
+        let output = directory.path().join("out");
+        assert!(archive.extract_all(&output, &[]).is_err());
+        assert!(!output.exists());
+        assert!(!directory.path().join("outside").exists());
+    }
+
+    #[test]
+    fn rejects_declared_entry_and_archive_limits_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("large-entries.zip");
+        write_archive(
+            &archive_path,
+            &[
+                ("first.bin", b"four", zip::CompressionMethod::Stored),
+                ("second.bin", b"four", zip::CompressionMethod::Stored),
+            ],
+        );
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+
+        let entry_limited_output = directory.path().join("entry-limited");
+        assert!(
+            archive
+                .extract_all_with_limits(&entry_limited_output, &[], 3, 16)
+                .is_err()
+        );
+        assert!(!entry_limited_output.exists());
+
+        let archive_limited_output = directory.path().join("archive-limited");
+        assert!(
+            archive
+                .extract_all_with_limits(&archive_limited_output, &[], 4, 7)
+                .is_err()
+        );
+        assert!(!archive_limited_output.exists());
+
+        let exact_limit_output = directory.path().join("exact-limit");
+        assert_eq!(
+            archive
+                .extract_all_with_limits(&exact_limit_output, &[], 4, 8)
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn rejects_output_larger_than_declared_archive_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("underreported-size.zip");
+        write_archive(
+            &archive_path,
+            &[("data.bin", b"four", zip::CompressionMethod::Stored)],
+        );
+        set_declared_uncompressed_size(&archive_path, 0, 3);
+
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+        assert!(archive.read_entry("data.bin").is_err());
+
+        let output = directory.path().join("out");
+        assert!(archive.extract_all_with_limits(&output, &[], 8, 3).is_err());
+        assert!(!output.join("data.bin").exists());
+    }
+
+    #[test]
+    fn removes_entry_when_actual_size_exceeds_declared_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("actual-output-overrun.zip");
+        write_archive(
+            &archive_path,
+            &[
+                ("first.bin", b"four", zip::CompressionMethod::Stored),
+                ("second.bin", b"four", zip::CompressionMethod::Stored),
+            ],
+        );
+        set_declared_uncompressed_size(&archive_path, 1, 3);
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+        let output = directory.path().join("out");
+        assert!(archive.extract_all(&output, &[]).is_err());
+        assert_eq!(fs::read(output.join("first.bin")).unwrap(), b"four");
+        assert!(!output.join("second.bin").exists());
+    }
+
+    #[test]
+    fn actual_archive_output_limit_keeps_prior_completed_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("archive-output-limit.zip");
+        write_archive(
+            &archive_path,
+            &[
+                ("first.bin", b"four", zip::CompressionMethod::Stored),
+                ("second.bin", b"four", zip::CompressionMethod::Stored),
+            ],
+        );
+        set_declared_uncompressed_size(&archive_path, 1, 3);
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+        let output = directory.path().join("out");
+        assert!(archive.extract_all_with_limits(&output, &[], 4, 7).is_err());
+        assert_eq!(fs::read(output.join("first.bin")).unwrap(), b"four");
+        assert!(!output.join("second.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_existing_destination_symlink_before_writing() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("destination-link.zip");
+        write_archive(
+            &archive_path,
+            &[("nested/file.bin", b"owned", zip::CompressionMethod::Stored)],
+        );
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let output = directory.path().join("out");
+        fs::create_dir(&output).unwrap();
+        symlink(&outside, output.join("nested")).unwrap();
+
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+        assert!(archive.extract_all(&output, &[]).is_err());
+        assert!(!outside.join("file.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_destination_root_symlink_before_writing() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("destination-root-link.zip");
+        write_archive(
+            &archive_path,
+            &[("file.bin", b"owned", zip::CompressionMethod::Stored)],
+        );
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let output = directory.path().join("out");
+        symlink(&outside, &output).unwrap();
+
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+        assert!(archive.extract_all(&output, &[]).is_err());
+        assert!(!outside.join("file.bin").exists());
+    }
+
+    #[test]
+    fn rejects_oversized_metadata_entry_before_reading() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive_path = directory.path().join("oversized-metadata.zip");
+        write_archive(
+            &archive_path,
+            &[("profile.json", b"{}", zip::CompressionMethod::Stored)],
+        );
+        set_declared_uncompressed_size(&archive_path, 0, MAX_IN_MEMORY_ENTRY_SIZE + 1);
+
+        let mut archive = ZipArchive::open(&archive_path).unwrap();
+        assert!(archive.read_entry("profile.json").is_err());
+    }
+
     fn write_archive(path: &Path, entries: &[(&str, &[u8], zip::CompressionMethod)]) {
         let file = File::create(path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
@@ -320,6 +662,34 @@ mod tests {
             .unwrap();
         contents[local_header + 8..local_header + 10].copy_from_slice(&method.to_le_bytes());
         contents[central_header + 10..central_header + 12].copy_from_slice(&method.to_le_bytes());
+        fs::write(path, contents).unwrap();
+    }
+
+    fn mark_first_entry_as_symlink(path: &Path) {
+        let mut contents = fs::read(path).unwrap();
+        let central_header = contents
+            .windows(4)
+            .position(|window| window == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+        contents[central_header + 4..central_header + 6].copy_from_slice(&0x0314u16.to_le_bytes());
+        contents[central_header + 38..central_header + 42]
+            .copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
+        fs::write(path, contents).unwrap();
+    }
+
+    fn set_declared_uncompressed_size(path: &Path, index: usize, size: u64) {
+        let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let entry = archive.by_index_raw(index).unwrap();
+        let local_header = entry.header_start() as usize;
+        let central_header = entry.central_header_start() as usize;
+        drop(entry);
+        drop(archive);
+
+        let mut contents = fs::read(path).unwrap();
+        contents[local_header + 22..local_header + 26]
+            .copy_from_slice(&(size as u32).to_le_bytes());
+        contents[central_header + 24..central_header + 28]
+            .copy_from_slice(&(size as u32).to_le_bytes());
         fs::write(path, contents).unwrap();
     }
 }

@@ -1022,13 +1022,22 @@ fn zip64_sizes_are_read_from_the_extra_field() {
 fn zip_slip_is_rejected_without_writing_outside_destination() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("evil.zip");
-    let specs = [ZipSpec {
-        name: "../escaped.txt",
-        method: 0,
-        compressed: b"owned",
-        original: b"owned",
-        bad_crc: false,
-    }];
+    let specs = [
+        ZipSpec {
+            name: "safe.txt",
+            method: 0,
+            compressed: b"safe",
+            original: b"safe",
+            bad_crc: false,
+        },
+        ZipSpec {
+            name: "../escaped.txt",
+            method: 0,
+            compressed: b"owned",
+            original: b"owned",
+            bad_crc: false,
+        },
+    ];
     std::fs::write(&path, build_zip(&specs)).unwrap();
     let mut z = ZipArchive::open(&path).unwrap();
     let out = dir.path().join("dest");
@@ -1039,6 +1048,7 @@ fn zip_slip_is_rejected_without_writing_outside_destination() {
     );
     assert!(!dir.path().join("escaped.txt").exists());
     assert!(!out.join("escaped.txt").exists());
+    assert!(!out.join("safe.txt").exists());
 }
 
 #[test]
