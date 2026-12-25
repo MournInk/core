@@ -374,9 +374,9 @@ async fn test_install_and_launch_plan() {
         .install("test-1.0", &InstallOptions::default())
         .await
         .expect("cold install");
-    // client jar + classpath lib + native jar + 2 asset objects. The Log4j config
+    // client jar + two classpath libs + native jar + 2 asset objects. The Log4j config
     // is fetched lazily when the command line is built, not during install.
-    assert_eq!(report.downloaded, 5, "client + lib + native + 2 assets");
+    assert_eq!(report.downloaded, 6, "client + 2 libs + native + 2 assets");
     assert_eq!(report.already_valid, 0);
     assert_eq!(report.assets_checked, 2);
     assert_eq!(report.natives_extracted, 1);
@@ -513,6 +513,8 @@ async fn test_install_and_launch_plan() {
         .map(|i| spec.args[i + 1].clone())
         .expect("classpath argument");
     assert!(cp.contains("lib-1.0.jar"));
+    assert!(cp.contains("native-1.0.jar"));
+    assert!(!cp.contains("native-1.0-natives-osx.jar"));
     assert!(cp.ends_with(paths.version_jar("test-1.0").to_str().unwrap()));
 
     for alias in ["latest", "latest-release", "latest-snapshot"] {

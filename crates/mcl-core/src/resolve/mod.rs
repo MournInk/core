@@ -30,6 +30,17 @@ pub struct ResolvedLibrary {
     pub native: Option<NativeLib>,
 }
 
+/// How the launcher makes a library available to the game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryRole {
+    /// A normal classpath entry, including Netty's platform-specific jars.
+    Classpath,
+    /// A modern native jar loaded from the classpath by the library itself.
+    ClasspathNative,
+    /// A legacy native archive extracted before launching the game.
+    ExtractNative,
+}
+
 /// A native jar to extract at install time.
 #[derive(Debug, Clone)]
 pub struct NativeLib {
@@ -40,6 +51,22 @@ pub struct NativeLib {
 }
 
 impl ResolvedLibrary {
+    /// The metadata format determines whether the launcher extracts this jar.
+    pub fn role(&self) -> LibraryRole {
+        if self.native.is_some() {
+            LibraryRole::ExtractNative
+        } else if self
+            .coord
+            .classifier
+            .as_deref()
+            .is_some_and(|s| s.starts_with("natives-"))
+        {
+            LibraryRole::ClasspathNative
+        } else {
+            LibraryRole::Classpath
+        }
+    }
+
     fn from_artifact(
         library: &Library,
         coord: Coordinate,
@@ -96,6 +123,15 @@ impl ResolvedVersion {
     ) -> Result<Vec<ResolvedLibrary>> {
         let mut out = Vec::with_capacity(self.libraries.len());
         let mut slots = std::collections::HashMap::with_capacity(self.libraries.len());
+        let mut insert = |item: ResolvedLibrary| {
+            let key = (item.coord.dedupe_key(), item.coord.extension.clone());
+            if let Some(&slot) = slots.get(&key) {
+                out[slot] = item;
+            } else {
+                slots.insert(key, out.len());
+                out.push(item);
+            }
+        };
         for lib in self
             .libraries
             .iter()
@@ -104,24 +140,48 @@ impl ResolvedVersion {
             let mut coord = Coordinate::parse(&lib.name)
                 .ok_or_else(|| Error::InvalidVersion(format!("bad library name '{}'", lib.name)))?;
             let downloads = lib.downloads.as_ref();
-            let native = native_descriptor(lib, platform);
-            let artifact = if let Some(native) = &native {
-                let classifier = downloads.and_then(|d| d.classifiers.get(&native.classifier));
-                if classifier.is_some() {
-                    coord.classifier = Some(native.classifier.clone());
+            let main = downloads.and_then(|d| d.artifact.as_ref());
+            let Some(native) = native_descriptor(lib, platform) else {
+                if lib.natives.is_none() || main.is_some() {
+                    insert(ResolvedLibrary::from_artifact(lib, coord, main, None)?);
                 }
-                classifier.or_else(|| downloads.and_then(|d| d.artifact.as_ref()))
-            } else {
-                downloads.and_then(|d| d.artifact.as_ref())
+                continue;
             };
-            let item = ResolvedLibrary::from_artifact(lib, coord, artifact, native)?;
-            let key = (item.coord.dedupe_key(), item.coord.extension.clone());
-            if let Some(&slot) = slots.get(&key) {
-                out[slot] = item;
-            } else {
-                slots.insert(key, out.len());
-                out.push(item);
+            crate::domain::validate_path_component(&native.classifier, "native classifier")?;
+            let classifier = downloads.and_then(|d| d.classifiers.get(&native.classifier));
+            if let Some(artifact) = main {
+                if downloads.is_some_and(|d| d.classifiers.is_empty()) {
+                    // Some legacy documents describe just the extraction archive.
+                    insert(ResolvedLibrary::from_artifact(
+                        lib,
+                        coord,
+                        main,
+                        Some(native),
+                    )?);
+                    continue;
+                }
+                // LWJGL 3.2 and text2speech ship both a Java library and a
+                // separate native archive in one declaration.
+                insert(ResolvedLibrary::from_artifact(
+                    lib,
+                    coord.clone(),
+                    Some(artifact),
+                    None,
+                )?);
             }
+            if classifier.is_none() && downloads.is_some_and(|d| !d.classifiers.is_empty()) {
+                return Err(Error::InvalidVersion(format!(
+                    "missing classifier '{}' for '{}'",
+                    native.classifier, lib.name
+                )));
+            }
+            coord.classifier = Some(native.classifier.clone());
+            insert(ResolvedLibrary::from_artifact(
+                lib,
+                coord,
+                classifier,
+                Some(native),
+            )?);
         }
         Ok(out)
     }
@@ -532,6 +592,63 @@ mod tests {
             libs[0].url,
             "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.16.0/fabric-loader-0.16.0.jar"
         );
+    }
+
+    #[test]
+    fn legacy_coordinates_expand_arch_and_skip_unsupported_platforms() {
+        use crate::version::Arch;
+        let rv = resolved(
+            r#"{"id":"old","mainClass":"M","libraries":[
+            {"name":"org.example:platform:1","natives":{"windows":"natives-windows-${arch}"},
+             "extract":{"exclude":["META-INF/"]}}
+        ]}"#,
+            None,
+        );
+        for (arch, bits) in [(Arch::X86, 32), (Arch::X86_64, 64)] {
+            let platform = Platform::new(OsName::Windows, arch, "10.0");
+            let libs = rv
+                .resolve_libraries(&platform, &Features::default())
+                .unwrap();
+            assert_eq!(libs.len(), 1);
+            assert_eq!(libs[0].role(), LibraryRole::ExtractNative);
+            assert_eq!(
+                libs[0].url,
+                format!(
+                    "https://libraries.minecraft.net/org/example/platform/1/platform-1-natives-windows-{bits}.jar"
+                )
+            );
+            assert_eq!(libs[0].native.as_ref().unwrap().exclude, ["META-INF/"]);
+        }
+        let linux = Platform::new(OsName::Linux, Arch::X86_64, "");
+        assert!(
+            rv.resolve_libraries(&linux, &Features::default())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn legacy_java_and_native_artifacts_are_independent() {
+        use crate::version::Arch;
+        let rv = resolved(
+            r#"{"id":"legacy","mainClass":"M","libraries":[
+            {"name":"org.lwjgl:lwjgl:3.2.2","natives":{"linux":"natives-linux"},
+             "downloads":{"artifact":{"url":"java.jar","sha1":"aa"},
+                          "classifiers":{"natives-linux":{"url":"native.jar","sha1":"bb"}}}}
+        ]}"#,
+            None,
+        );
+        let linux = Platform::new(OsName::Linux, Arch::X86_64, "");
+        let libs = rv.resolve_libraries(&linux, &Features::default()).unwrap();
+        assert_eq!(libs.len(), 2);
+        assert_eq!(libs[0].role(), LibraryRole::Classpath);
+        assert_eq!(libs[0].sha1.as_deref(), Some("aa"));
+        assert_eq!(libs[1].role(), LibraryRole::ExtractNative);
+        assert_eq!(libs[1].sha1.as_deref(), Some("bb"));
+        let mac = Platform::new(OsName::Osx, Arch::Arm64, "");
+        let libs = rv.resolve_libraries(&mac, &Features::default()).unwrap();
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].role(), LibraryRole::Classpath);
     }
 
     #[test]

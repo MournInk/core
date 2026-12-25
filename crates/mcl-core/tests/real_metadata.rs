@@ -66,6 +66,40 @@ fn real_version_classpath_is_complete() {
 }
 
 #[test]
+fn modern_natives_and_netty_follow_the_declared_os_rules() {
+    use mcl_core::resolve::LibraryRole;
+    use version::{Arch, OsName};
+    let json = version::parse_version(&fixture("version.json")).unwrap();
+    let resolved = version::merge_chain(&[(json.id.clone(), json)]).unwrap();
+    for (os, cp_count, native_count) in [
+        (OsName::Osx, 81, 24),
+        (OsName::Windows, 75, 21),
+        (OsName::Linux, 67, 11),
+    ] {
+        for arch in [Arch::X86_64, Arch::Arm64] {
+            let platform = Platform::new(os, arch, "");
+            let libs = resolved
+                .resolve_libraries(&platform, &Features::default())
+                .unwrap();
+            assert_eq!(libs.len() + 1, cp_count, "{os:?} {arch:?}");
+            assert_eq!(
+                libs.iter()
+                    .filter(|l| l.role() == LibraryRole::ClasspathNative)
+                    .count(),
+                native_count
+            );
+            assert!(libs.iter().all(|l| l.native.is_none()));
+            let netty: Vec<_> = libs
+                .iter()
+                .filter(|l| l.coord.group == "io.netty")
+                .collect();
+            assert!(!netty.is_empty());
+            assert!(netty.iter().all(|l| l.role() == LibraryRole::Classpath));
+        }
+    }
+}
+
+#[test]
 fn real_arguments_expand_without_unknown_placeholders() {
     let json = version::parse_version(&fixture("version.json")).unwrap();
     let resolved = version::merge_chain(&[("26.3".to_string(), json)]).unwrap();
